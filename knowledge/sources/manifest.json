@@ -1,0 +1,11 @@
+{
+  "corpus_version": "2026.07.13",
+  "locale": "zh-CN",
+  "jurisdiction": "中国大陆",
+  "generated_at": "2026-07-13",
+  "official_domains": ["support.apple.com", "apple.com.cn", "support.lenovo.com.cn", "consumerservice.lenovo.com.cn"],
+  "files": {
+    "apple_iphone_zh_cn.json": {"record_count": 12},
+    "lenovo_legion_zh_cn.json": {"record_count": 12}
+  }
+}

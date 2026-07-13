@@ -15,6 +15,7 @@ OFFICIAL_DOMAINS = {
     "apple.com.cn",
     "www.apple.com.cn",
     "support.lenovo.com.cn",
+    "consumerservice.lenovo.com.cn",
     "www.lenovo.com.cn",
     "lenovo.com.cn",
     "download.lenovo.com",
