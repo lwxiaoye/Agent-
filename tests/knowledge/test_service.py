@@ -1,0 +1,66 @@
+from knowledge.models import KnowledgeChunk, RetrievalResult
+from knowledge.service import KnowledgeService
+
+
+def _result(brand="apple", score=0.8, url="https://support.apple.com/x", title="电池"):
+    chunk = KnowledgeChunk(
+        chunk_id=f"{brand}-{title}", record_id=f"{brand}-record", brand=brand,
+        product="iphone" if brand == "apple" else "legion", topic="battery",
+        title=title, content="先检查电源连接，再查看官方电池状态。", source_url=url,
+        source_title="官方支持", locale="zh-CN", jurisdiction="中国大陆",
+        retrieved_at="2026-07-13", keywords=("电池",), chunk_index=0,
+    )
+    return RetrievalResult(chunk, score)
+
+
+class FakeRepository:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def search(self, query, **kwargs):
+        self.calls.append((query, kwargs))
+        return self.results
+
+
+def test_detects_brand_and_filters_repository():
+    repo = FakeRepository([_result("lenovo")])
+    service = KnowledgeService(repo, top_k=5, min_score=0.45)
+
+    outcome = service.search("拯救者电池为什么充不进去")
+
+    assert outcome.brand == "lenovo"
+    assert repo.calls[0][1]["brand"] == "lenovo"
+    assert len(outcome.results) == 1
+
+
+def test_deduplicates_sources_and_rejects_low_scores():
+    url = "https://support.apple.com/x"
+    repo = FakeRepository([_result(score=0.9, url=url), _result(score=0.7, url=url), _result(score=0.2)])
+    service = KnowledgeService(repo, top_k=5, min_score=0.45)
+
+    outcome = service.search("iPhone 电池")
+
+    assert len(outcome.results) == 1
+    assert len(outcome.citations) == 1
+
+
+def test_fallback_answer_contains_numbered_citation():
+    service = KnowledgeService(FakeRepository([_result()]), top_k=5, min_score=0.45)
+    outcome = service.search("iPhone 电池")
+
+    answer = service.build_fallback_answer("iPhone 电池", outcome)
+
+    assert "Demo 降级模式" in answer
+    assert "[1]" in answer
+    assert "https://support.apple.com/x" in answer
+
+
+def test_no_result_escalates_to_matching_official_support():
+    service = KnowledgeService(FakeRepository([]), top_k=5, min_score=0.45)
+
+    apple = service.build_fallback_answer("iPhone 未知问题", service.search("iPhone 未知问题"))
+    lenovo = service.build_fallback_answer("拯救者未知问题", service.search("拯救者未知问题"))
+
+    assert "https://support.apple.com/zh-cn/contact" in apple
+    assert "https://support.lenovo.com.cn/" in lenovo

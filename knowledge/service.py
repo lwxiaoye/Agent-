@@ -1,0 +1,94 @@
+"""Retrieval policy, context assembly, citations, and safe fallback answers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .models import RetrievalResult
+
+
+APPLE_SUPPORT = "https://support.apple.com/zh-cn/contact"
+LENOVO_SUPPORT = "https://support.lenovo.com.cn/"
+
+
+@dataclass(frozen=True)
+class Citation:
+    number: int
+    title: str
+    url: str
+    brand: str
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    query: str
+    brand: str | None
+    results: tuple[RetrievalResult, ...]
+    citations: tuple[Citation, ...]
+
+
+def detect_brand(query: str) -> str | None:
+    normalized = query.lower()
+    if any(token in normalized for token in ("iphone", "苹果手机", "苹果 手机", "ios", "apple")):
+        return "apple"
+    if any(token in normalized for token in ("拯救者", "legion", "联想电脑", "联想 笔记本")):
+        return "lenovo"
+    return None
+
+
+class KnowledgeService:
+    def __init__(self, repository, *, top_k: int, min_score: float, max_context_chars: int = 6000):
+        self.repository = repository
+        self.top_k = top_k
+        self.min_score = min_score
+        self.max_context_chars = max_context_chars
+
+    def search(self, query: str) -> SearchOutcome:
+        brand = detect_brand(query)
+        raw = self.repository.search(query, top_k=self.top_k, brand=brand)
+        accepted = [result for result in raw if result.score >= self.min_score]
+        unique: list[RetrievalResult] = []
+        seen_urls: set[str] = set()
+        for result in sorted(accepted, key=lambda item: item.score, reverse=True):
+            if result.chunk.source_url in seen_urls:
+                continue
+            seen_urls.add(result.chunk.source_url)
+            unique.append(result)
+        citations = tuple(
+            Citation(index, result.chunk.source_title, result.chunk.source_url, result.chunk.brand)
+            for index, result in enumerate(unique, start=1)
+        )
+        return SearchOutcome(query, brand, tuple(unique), citations)
+
+    def build_context(self, outcome: SearchOutcome) -> str:
+        parts: list[str] = []
+        used = 0
+        for citation, result in zip(outcome.citations, outcome.results):
+            part = (
+                f"[{citation.number}] {result.chunk.title}\n"
+                f"{result.chunk.content}\n"
+                f"来源：{citation.title} - {citation.url}"
+            )
+            if parts and used + len(part) > self.max_context_chars:
+                break
+            parts.append(part)
+            used += len(part)
+        return "\n\n".join(parts)
+
+    def build_fallback_answer(self, query: str, outcome: SearchOutcome) -> str:
+        if not outcome.results:
+            support = APPLE_SUPPORT if outcome.brand == "apple" else LENOVO_SUPPORT
+            label = "Apple" if outcome.brand == "apple" else "联想"
+            return (
+                "知识库中暂时没有足够可靠的答案，我不会猜测具体售后结论。"
+                f"请通过 {label} 官方支持继续确认：{support}"
+            )
+        lines = ["当前处于 Demo 降级模式，以下回答直接依据本地官方资料摘要："]
+        for citation, result in zip(outcome.citations, outcome.results):
+            lines.append(f"- {result.chunk.content} [{citation.number}]")
+        lines.append("来源：")
+        lines.extend(
+            f"[{citation.number}] {citation.title} - {citation.url}"
+            for citation in outcome.citations
+        )
+        return "\n".join(lines)
