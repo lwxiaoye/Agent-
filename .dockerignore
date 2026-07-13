@@ -1,0 +1,13 @@
+.git
+.idea
+.venv
+.worktrees
+.env
+data
+chroma_data
+logs
+.pytest_cache
+htmlcov
+__pycache__
+*.pyc
+*.sqlite*
