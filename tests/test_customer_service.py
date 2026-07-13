@@ -1,0 +1,108 @@
+from dataclasses import dataclass
+
+from customer_service import CustomerService
+from knowledge.models import KnowledgeChunk, RetrievalResult
+from knowledge.service import Citation, SearchOutcome
+
+
+def _outcome(brand="apple"):
+    chunk = KnowledgeChunk(
+        chunk_id="c1", record_id="r1", brand=brand,
+        product="iphone" if brand == "apple" else "legion", topic="battery",
+        title="电池检查", content="先检查电源连接，再通过官方渠道诊断。",
+        source_url="https://support.apple.com/x" if brand == "apple" else "https://support.lenovo.com.cn/",
+        source_title="官方支持", locale="zh-CN", jurisdiction="中国大陆",
+        retrieved_at="2026-07-13", keywords=("电池",), chunk_index=0,
+    )
+    result = RetrievalResult(chunk, 0.9)
+    citation = Citation(1, chunk.source_title, chunk.source_url, brand)
+    return SearchOutcome("query", brand, (result,), (citation,))
+
+
+class FakeKnowledge:
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.queries = []
+
+    def search(self, query):
+        self.queries.append(query)
+        return self.outcome
+
+    def build_context(self, outcome):
+        return "[1] 官方知识：先检查电源连接。"
+
+    def build_fallback_answer(self, query, outcome):
+        return "Demo 降级模式：[1] 先检查电源连接。\n[1] https://support.apple.com/x"
+
+
+class FakeLlm:
+    def __init__(self, response=None, error=None):
+        self.response = response
+        self.error = error
+        self.calls = []
+
+    def complete(self, *, system, user):
+        self.calls.append((system, user))
+        if self.error:
+            raise self.error
+        return self.response
+
+
+class FakeConversations:
+    def __init__(self):
+        self.messages = []
+
+    def create_session(self, session_id=None):
+        return session_id or "00000000-0000-0000-0000-000000000001"
+
+    def add_message(self, session_id, role, content):
+        self.messages.append((session_id, role, content))
+
+
+def test_iphone_question_is_grounded_and_persisted():
+    knowledge = FakeKnowledge(_outcome("apple"))
+    llm = FakeLlm("请检查电源连接。[1]")
+    conversations = FakeConversations()
+    service = CustomerService(knowledge, conversations, llm)
+
+    result = service.handle("iPhone 为什么充不进去电", "00000000-0000-0000-0000-000000000001")
+
+    assert result["query_type"] == "technical_support"
+    assert result["model_status"] == "ok"
+    assert result["citations"][0]["url"].startswith("https://support.apple.com/")
+    assert "只依据" in llm.calls[0][0]
+    assert conversations.messages[0][1] == "user"
+    assert conversations.messages[-1][1] == "assistant"
+
+
+def test_legion_question_routes_to_technical_support():
+    service = CustomerService(FakeKnowledge(_outcome("lenovo")), FakeConversations(), FakeLlm("检查官方驱动。[1]"))
+
+    result = service.handle("拯救者无线网卡驱动怎么更新")
+
+    assert result["query_type"] == "technical_support"
+    assert result["agent"] == "技术支持专家"
+
+
+def test_model_error_uses_grounded_fallback():
+    service = CustomerService(
+        FakeKnowledge(_outcome("apple")), FakeConversations(), FakeLlm(error=TimeoutError("timeout"))
+    )
+
+    result = service.handle("iPhone 电池问题")
+
+    assert result["model_status"] == "fallback"
+    assert "Demo 降级模式" in result["response"]
+    assert "timeout" not in result["response"].lower()
+
+
+def test_out_of_scope_skips_retrieval_and_model():
+    knowledge = FakeKnowledge(_outcome("apple"))
+    llm = FakeLlm("不应调用")
+    service = CustomerService(knowledge, FakeConversations(), llm)
+
+    result = service.handle("帮我写一首关于月亮的诗")
+
+    assert result["query_type"] == "out_of_scope"
+    assert knowledge.queries == []
+    assert llm.calls == []
