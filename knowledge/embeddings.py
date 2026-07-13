@@ -42,7 +42,10 @@ class BgeEmbeddingService:
 
     @property
     def dimension(self) -> int:
-        return int(self._get_encoder().get_sentence_embedding_dimension())
+        encoder = self._get_encoder()
+        if hasattr(encoder, "get_embedding_dimension"):
+            return int(encoder.get_embedding_dimension())
+        return int(encoder.get_sentence_embedding_dimension())
 
     def _encode(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:

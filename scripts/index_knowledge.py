@@ -1,6 +1,11 @@
 """Idempotently rebuild the Chroma collection from curated source files."""
 
 from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from knowledge.embeddings import BgeEmbeddingService
 from knowledge.repository import ChromaKnowledgeRepository
@@ -9,7 +14,7 @@ from settings import Settings
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[1]
+    root = ROOT
     settings = Settings.from_env().with_paths_resolved(root).validate()
     embeddings = BgeEmbeddingService(
         settings.embedding_model,

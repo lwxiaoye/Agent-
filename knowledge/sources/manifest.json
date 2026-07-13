@@ -5,7 +5,7 @@
   "generated_at": "2026-07-13",
   "official_domains": ["support.apple.com", "apple.com.cn", "support.lenovo.com.cn", "consumerservice.lenovo.com.cn"],
   "files": {
-    "apple_iphone_zh_cn.json": {"record_count": 12},
-    "lenovo_legion_zh_cn.json": {"record_count": 12}
+    "apple_iphone_zh_cn.json": {"record_count": 12, "sha256": "9ad81a7686855145d19e807dbe71b4e8d0c8add63dc92ef8041f023a2e9138e5"},
+    "lenovo_legion_zh_cn.json": {"record_count": 12, "sha256": "0075fd08daa7f4c74ade02d777f6953e610e982061f5324e29264f88e2823f78"}
   }
 }
