@@ -389,3 +389,4 @@ tmp/
 *.backup
 
 .langgraph_api
+.worktrees/
