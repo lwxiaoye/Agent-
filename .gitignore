@@ -358,6 +358,14 @@ config.ini
 secrets.json
 .env.local
 .env.production
+.env
+data/
+chroma_data/
+logs/
+.pytest_cache/
+.coverage
+htmlcov/
+.model-cache/
 
 # LangGraph specific
 .langgraph/

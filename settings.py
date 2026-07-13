@@ -1,0 +1,143 @@
+"""Validated application settings loaded from environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+
+class SettingsError(ValueError):
+    """Raised when application configuration is invalid."""
+
+
+def _positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise SettingsError(f"{name} must be an integer") from exc
+    if value <= 0:
+        raise SettingsError(f"{name} must be greater than zero")
+    return value
+
+
+def _boolean(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise SettingsError(f"{name} must be true or false")
+
+
+@dataclass(frozen=True, repr=False)
+class Settings:
+    app_env: str
+    app_host: str
+    app_port: int
+    app_data_dir: Path
+    database_path: Path
+    flask_secret_key: str
+    flask_debug: bool
+    max_message_chars: int
+    max_request_bytes: int
+    deepseek_api_key: str
+    deepseek_base_url: str
+    deepseek_model: str
+    http_timeout: int
+    http_max_retries: int
+    chroma_host: str
+    chroma_port: int
+    chroma_ssl: bool
+    chroma_collection: str
+    embedding_model: str
+    embedding_revision: str
+    embedding_batch_size: int
+    retrieval_top_k: int
+    retrieval_min_score: float
+
+    @classmethod
+    def from_env(cls, *, load_file: bool = True) -> "Settings":
+        if load_file:
+            try:
+                from dotenv import load_dotenv
+            except ImportError:
+                pass
+            else:
+                load_dotenv()
+
+        data_dir = Path(os.getenv("APP_DATA_DIR", "data")).expanduser()
+        api_key = os.getenv("DEEPSEEK_API_KEY", os.getenv("OPENAI_API_KEY", ""))
+        base_url = os.getenv(
+            "DEEPSEEK_BASE_URL",
+            os.getenv("OPENAI_BASE_URL", "https://api.deepseek.com"),
+        ).rstrip("/")
+        model = os.getenv(
+            "DEEPSEEK_MODEL",
+            os.getenv("OPENAI_MODEL", "deepseek-v4-flash"),
+        )
+        try:
+            min_score = float(os.getenv("RETRIEVAL_MIN_SCORE", "0.45"))
+        except ValueError as exc:
+            raise SettingsError("RETRIEVAL_MIN_SCORE must be a number") from exc
+        if not 0 <= min_score <= 1:
+            raise SettingsError("RETRIEVAL_MIN_SCORE must be between 0 and 1")
+
+        return cls(
+            app_env=os.getenv("APP_ENV", "development").strip().lower(),
+            app_host=os.getenv("APP_HOST", "127.0.0.1"),
+            app_port=_positive_int("APP_PORT", int(os.getenv("FLASK_PORT", "5000"))),
+            app_data_dir=data_dir,
+            database_path=Path(
+                os.getenv("DATABASE_PATH", str(data_dir / "conversations.sqlite3"))
+            ).expanduser(),
+            flask_secret_key=os.getenv("FLASK_SECRET_KEY", ""),
+            flask_debug=_boolean("FLASK_DEBUG", False),
+            max_message_chars=_positive_int("MAX_MESSAGE_CHARS", 4000),
+            max_request_bytes=_positive_int("MAX_REQUEST_BYTES", 32768),
+            deepseek_api_key=api_key,
+            deepseek_base_url=base_url,
+            deepseek_model=model,
+            http_timeout=_positive_int("HTTP_TIMEOUT", 30),
+            http_max_retries=_positive_int("HTTP_MAX_RETRIES", 3),
+            chroma_host=os.getenv("CHROMA_HOST", "127.0.0.1"),
+            chroma_port=_positive_int("CHROMA_PORT", 8000),
+            chroma_ssl=_boolean("CHROMA_SSL", False),
+            chroma_collection=os.getenv("CHROMA_COLLECTION", "customer_support_zh_cn"),
+            embedding_model=os.getenv(
+                "EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5"
+            ),
+            embedding_revision=os.getenv("EMBEDDING_REVISION", "main"),
+            embedding_batch_size=_positive_int("EMBEDDING_BATCH_SIZE", 32),
+            retrieval_top_k=_positive_int("RETRIEVAL_TOP_K", 5),
+            retrieval_min_score=min_score,
+        )
+
+    def validate(self) -> "Settings":
+        if self.app_env == "production" and len(self.flask_secret_key) < 16:
+            raise SettingsError(
+                "FLASK_SECRET_KEY must contain at least 16 characters in production"
+            )
+        if not self.deepseek_base_url.startswith(("https://", "http://")):
+            raise SettingsError("DEEPSEEK_BASE_URL must be an HTTP(S) URL")
+        if not self.deepseek_model.strip():
+            raise SettingsError("DEEPSEEK_MODEL must not be empty")
+        return self
+
+    def with_paths_resolved(self, root: Path) -> "Settings":
+        data_dir = self.app_data_dir
+        database_path = self.database_path
+        if not data_dir.is_absolute():
+            data_dir = root / data_dir
+        if not database_path.is_absolute():
+            database_path = root / database_path
+        return replace(self, app_data_dir=data_dir, database_path=database_path)
+
+    def __repr__(self) -> str:
+        safe = {**self.__dict__, "deepseek_api_key": "***" if self.deepseek_api_key else ""}
+        values = ", ".join(f"{key}={value!r}" for key, value in safe.items())
+        return f"Settings({values})"
