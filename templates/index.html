@@ -1505,7 +1505,7 @@
             }
 
             if (!appliedMarkdown) {
-                body.innerHTML = text;
+                body.textContent = text;
             }
 
             contentDiv.appendChild(body);
@@ -1912,7 +1912,15 @@
                     addMessage('assistant', '抱歉，系统出现错误：' + data.error);
                     console.error('聊天API错误:', data.error);
                 } else if (data.response) {
-                    addMessage('assistant', data.response);
+                    var renderedResponse = data.response;
+                    if (Array.isArray(data.citations) && data.citations.length) {
+                        renderedResponse += '\n\n**官方来源**\n';
+                        data.citations.forEach(function (citation) {
+                            renderedResponse += '\n[' + citation.number + '] ['
+                                + citation.title + '](' + citation.url + ')';
+                        });
+                    }
+                    addMessage('assistant', renderedResponse);
                     // 插在「本条」助手气泡内；勿在 addMessage 之前选取 :last-child，否则会误插在上一轮回复上造成「两条回复」观感
                     if (data.agent || data.query_type) {
                         var agentInfo = document.createElement('div');
