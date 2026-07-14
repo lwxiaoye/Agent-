@@ -12,15 +12,62 @@ from .models import RetrievalResult
 APPLE_SUPPORT = "https://support.apple.com/zh-cn/contact"
 LENOVO_SUPPORT = "https://support.lenovo.com.cn/"
 LOGGER = logging.getLogger(__name__)
-APPLE_WEB_INTENT = (
-    "iphone", "ios", "手机", "型号", "支持", "维修", "保修", "售后", "电池",
-    "充电", "系统", "账户", "support", "repair", "warranty", "phone", "model",
-    "battery", "charging",
+APPLE_WEB_ZH_TERMS = (
+    "手机",
+    "型号",
+    "支持",
+    "维修",
+    "保修",
+    "售后",
+    "电池",
+    "充电",
+    "系统",
+    "账户",
+    "面容",
 )
-LENOVO_WEB_INTENT = (
-    "拯救者", "电脑", "笔记本", "型号", "支持", "维修", "保修", "售后", "驱动",
-    "电池", "legion", "support", "repair", "warranty", "computer", "laptop",
-    "model", "driver", "battery",
+APPLE_WEB_EN_TERMS = (
+    "iphone",
+    "ios",
+    "face id",
+    "apple id",
+    "icloud",
+    "support",
+    "repair",
+    "warranty",
+    "phone",
+    "model",
+    "battery",
+    "charging",
+    "camera",
+    "screen",
+)
+LENOVO_WEB_ZH_TERMS = (
+    "拯救者",
+    "电脑",
+    "笔记本",
+    "型号",
+    "支持",
+    "维修",
+    "保修",
+    "售后",
+    "驱动",
+    "电池",
+    "摄像头",
+)
+LENOVO_WEB_EN_TERMS = (
+    "legion",
+    "support",
+    "repair",
+    "warranty",
+    "computer",
+    "laptop",
+    "notebook",
+    "model",
+    "driver",
+    "battery",
+    "webcam",
+    "camera",
+    "screen",
 )
 
 
@@ -44,7 +91,12 @@ def detect_brand(query: str) -> str | None:
     normalized = query.lower()
     if (
         any(token in normalized for token in ("苹果手机", "苹果 手机"))
-        or ("苹果" in normalized and any(token in normalized for token in APPLE_WEB_INTENT))
+        or (
+            "苹果" in normalized
+            and _contains_any_term(
+                normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS
+            )
+        )
         or re.search(
         r"(?<![a-z])(?:iphone|ios|apple)(?![a-z])", normalized
         )
@@ -52,7 +104,12 @@ def detect_brand(query: str) -> str | None:
         return "apple"
     if (
         any(token in normalized for token in ("拯救者", "联想电脑", "联想 笔记本"))
-        or ("联想" in normalized and any(token in normalized for token in LENOVO_WEB_INTENT))
+        or (
+            "联想" in normalized
+            and _contains_any_term(
+                normalized, LENOVO_WEB_ZH_TERMS, LENOVO_WEB_EN_TERMS
+            )
+        )
         or re.search(
         r"(?<![a-z])(?:legion|lenovo)(?![a-z])", normalized
         )
@@ -61,12 +118,27 @@ def detect_brand(query: str) -> str | None:
     return None
 
 
+def _contains_english_term(text: str, term: str) -> bool:
+    pattern = re.escape(term).replace(r"\ ", r"\s+")
+    return re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", text) is not None
+
+
+def _contains_any_term(
+    text: str,
+    zh_terms: tuple[str, ...],
+    en_terms: tuple[str, ...],
+) -> bool:
+    return any(term in text for term in zh_terms) or any(
+        _contains_english_term(text, term) for term in en_terms
+    )
+
+
 def _is_web_search_eligible(query: str, brand: str | None) -> bool:
     normalized = query.lower()
     if brand == "apple":
-        return any(token in normalized for token in APPLE_WEB_INTENT)
+        return _contains_any_term(normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS)
     if brand == "lenovo":
-        return any(token in normalized for token in LENOVO_WEB_INTENT)
+        return _contains_any_term(normalized, LENOVO_WEB_ZH_TERMS, LENOVO_WEB_EN_TERMS)
     return False
 
 

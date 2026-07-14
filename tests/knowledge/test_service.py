@@ -165,3 +165,24 @@ def test_context_has_hard_limit_even_for_first_result():
 
     assert len(context) <= 200
     assert "https://support.apple.com/x" in context
+
+
+def test_english_web_intent_uses_word_boundaries_and_product_features():
+    for query in ("Apple saxophone lessons", "Apple headphones reviews"):
+        web = FakeWebSearch([_result(url="https://apple.com/iphone/")])
+        service = KnowledgeService(
+            FakeRepository([]), top_k=5, min_score=0.45, web_search=web
+        )
+        assert service.search(query).results == ()
+        assert web.calls == []
+
+    for query, brand in (
+        ("Apple Face ID 无法使用", "apple"),
+        ("Lenovo webcam not working", "lenovo"),
+    ):
+        web = FakeWebSearch([_result(brand=brand)])
+        service = KnowledgeService(
+            FakeRepository([]), top_k=5, min_score=0.45, web_search=web
+        )
+        assert service.search(query).results
+        assert web.calls == [(query, brand)]
