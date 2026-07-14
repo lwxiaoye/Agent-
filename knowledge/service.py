@@ -95,6 +95,13 @@ TECHNICAL_EN_TERMS = (
     "issue",
     "problem",
 )
+APPLE_NON_DEVICE_ZH_TERMS = (
+    "水果",
+    "果汁",
+    "果树",
+    "食用",
+    "吃",
+)
 
 
 @dataclass(frozen=True)
@@ -115,10 +122,17 @@ class SearchOutcome:
 
 def detect_brand(query: str) -> str | None:
     normalized = query.lower()
+    apple_device_phrase = any(
+        token in normalized for token in ("苹果手机", "苹果 手机")
+    )
+    apple_non_device_context = any(
+        token in normalized for token in APPLE_NON_DEVICE_ZH_TERMS
+    )
     if (
-        any(token in normalized for token in ("苹果手机", "苹果 手机"))
+        apple_device_phrase
         or (
             "苹果" in normalized
+            and not apple_non_device_context
             and (
                 is_technical_support_query(query)
                 or _contains_any_term(

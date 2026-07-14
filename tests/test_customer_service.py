@@ -178,3 +178,16 @@ def test_out_of_scope_skips_retrieval_and_model():
     assert result["query_type"] == "out_of_scope"
     assert knowledge.queries == []
     assert llm.calls == []
+
+
+def test_apple_fruit_fault_words_stay_out_of_scope():
+    for query in ("苹果水果不能吃了", "苹果果汁有问题"):
+        knowledge = FakeKnowledge(_outcome("apple"))
+        llm = FakeLlm("不应调用")
+        service = CustomerService(knowledge, FakeConversations(), llm)
+
+        result = service.handle(query)
+
+        assert result["query_type"] == "out_of_scope"
+        assert knowledge.queries == []
+        assert llm.calls == []
