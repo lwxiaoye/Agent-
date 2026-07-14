@@ -220,6 +220,168 @@ class FakePool:
         return _ConnectionContext(self._connection)
 
 
+NON_EVENT_WRITES = (
+    "create_tool_run",
+    "update_tool_run",
+    "create_approval",
+    "update_approval",
+    "append_audit_entry",
+)
+
+
+def _invoke_non_event_write(store, operation):
+    if operation == "create_tool_run":
+        return store.create_tool_run(
+            "case-1", expected_version=0, tool_name="lookup", arguments={"serial": "abc"}
+        )
+    if operation == "update_tool_run":
+        return store.update_tool_run(
+            "case-1", "tool-1", expected_version=0, status="succeeded", result={"ok": True}
+        )
+    if operation == "create_approval":
+        return store.create_approval("case-1", expected_version=0, details={"repair": "battery"})
+    if operation == "update_approval":
+        return store.update_approval(
+            "case-1", "approval-1", expected_version=0, status="approved",
+            decision={"actor": "customer"},
+        )
+    return store.append_audit_entry(
+        "case-1", expected_version=0, action="approval_requested", details={"source": "runtime"}
+    )
+
+
+class TransactionCursor:
+    def __init__(self, connection):
+        self.connection = connection
+        self._result = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, params):
+        normalized = " ".join(sql.split())
+        self.connection.pool.executions.append((self.connection.identity, normalized, params))
+        now = datetime.now(timezone.utc)
+        if normalized.startswith("SELECT case_id, tenant_id"):
+            self._result = (
+                "case-1", "demo", "customer-1", "new",
+                self.connection.pool.case_version, now, now,
+            )
+        elif normalized.startswith("SELECT tenant_id, version"):
+            if "AND version = %s" in normalized:
+                self._result = self.connection.pool.lock_result
+            else:
+                self._result = self.connection.pool.diagnosis_result
+        elif normalized.startswith(("INSERT INTO", "UPDATE tool_runs", "UPDATE approvals")):
+            if self.connection.pool.fail_dml:
+                raise RuntimeError("child write failed")
+            if "tool_runs" in normalized:
+                self._result = (
+                    "tool-1", "case-1", "demo", "lookup", "pending", {}, None,
+                    None, now, now,
+                )
+            elif "approvals" in normalized:
+                self._result = (
+                    "approval-1", "case-1", "demo", "pending", {}, None, now, now,
+                )
+            else:
+                self._result = ("audit-1", "case-1", "demo", "action", {}, now)
+
+    def fetchone(self):
+        return self._result
+
+
+class TransactionConnection:
+    def __init__(self, pool, identity):
+        self.pool = pool
+        self.identity = identity
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return TransactionCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class TransactionAwarePool:
+    def __init__(self, *, case_version=0, lock_result=("demo", 0),
+                 diagnosis_result=("demo", 0), fail_dml=False):
+        self.case_version = case_version
+        self.lock_result = lock_result
+        self.diagnosis_result = diagnosis_result
+        self.fail_dml = fail_dml
+        self.connections = []
+        self.executions = []
+
+    def connection(self):
+        connection = TransactionConnection(self, len(self.connections) + 1)
+        self.connections.append(connection)
+        return _ConnectionContext(connection)
+
+
+@pytest.mark.parametrize("operation", NON_EVENT_WRITES)
+def test_postgres_non_event_write_locks_and_writes_in_one_transaction(operation):
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool()
+    _invoke_non_event_write(PostgresCaseStore(pool), operation)
+
+    assert len(pool.connections) == 1
+    assert pool.connections[0].commits == 1
+    assert pool.connections[0].rollbacks == 0
+    assert len(pool.executions) == 2
+    lock_identity, lock_sql, lock_params = pool.executions[0]
+    dml_identity, dml_sql, _ = pool.executions[1]
+    assert lock_identity == dml_identity
+    assert "SELECT tenant_id, version FROM cases" in lock_sql
+    assert "version = %s" in lock_sql
+    assert "FOR UPDATE" in lock_sql
+    assert lock_params == ("case-1", 0)
+    assert dml_sql.startswith(("INSERT INTO", "UPDATE tool_runs", "UPDATE approvals"))
+
+
+@pytest.mark.parametrize("operation", NON_EVENT_WRITES)
+def test_postgres_stale_non_event_write_never_executes_child_dml(operation):
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool(
+        case_version=1, lock_result=None, diagnosis_result=("demo", 1)
+    )
+
+    with pytest.raises(VersionConflict):
+        _invoke_non_event_write(PostgresCaseStore(pool), operation)
+
+    assert len(pool.connections) == 1
+    assert pool.connections[0].commits == 0
+    assert pool.connections[0].rollbacks == 1
+    assert all(
+        not sql.startswith(("INSERT INTO", "UPDATE tool_runs", "UPDATE approvals"))
+        for _, sql, _ in pool.executions
+    )
+
+
+@pytest.mark.parametrize("operation", NON_EVENT_WRITES)
+def test_postgres_non_event_write_rolls_back_child_dml_failure(operation):
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool(fail_dml=True)
+
+    with pytest.raises(RuntimeError, match="child write failed"):
+        _invoke_non_event_write(PostgresCaseStore(pool), operation)
+
+    assert len(pool.connections) == 1
+    assert pool.connections[0].commits == 0
+    assert pool.connections[0].rollbacks == 1
+
+
 def test_postgres_append_event_is_parameterized_and_atomic():
     from harness.postgres_store import PostgresCaseStore
 

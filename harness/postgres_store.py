@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from harness.state_machine import CaseState
@@ -124,14 +124,17 @@ class PostgresCaseStore:
     def create_tool_run(self, case_id: str, *, expected_version: int, tool_name: str,
                         arguments: dict[str, Any], idempotency_key: str | None = None,
                         tenant_id: str | None = None) -> ToolRunRecord:
-        case = self._validate_version(case_id, expected_version, tenant_id)
-        row = self._write_one(
+        row = self._checked_write_one(
+            case_id, expected_version, tenant_id,
             """INSERT INTO tool_runs
                    (tool_run_id, case_id, tenant_id, tool_name, status, arguments, idempotency_key)
                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
                RETURNING tool_run_id, case_id, tenant_id, tool_name, status, arguments,
                          result, idempotency_key, created_at, updated_at""",
-            (str(uuid4()), case_id, case.tenant_id, tool_name, "pending", _json(arguments), idempotency_key),
+            lambda actual_tenant: (
+                str(uuid4()), case_id, actual_tenant, tool_name, "pending",
+                _json(arguments), idempotency_key,
+            ),
         )
         return self._tool_run(row)
 
@@ -159,14 +162,15 @@ class PostgresCaseStore:
     def update_tool_run(self, case_id: str, tool_run_id: str, *, expected_version: int,
                         status: str, result: dict[str, Any] | None = None,
                         tenant_id: str | None = None) -> ToolRunRecord:
-        self._validate_version(case_id, expected_version, tenant_id)
-        row = self._write_one(
+        row = self._checked_write_one(
+            case_id, expected_version, tenant_id,
             """UPDATE tool_runs SET status = %s, result = %s::jsonb,
                       updated_at = CURRENT_TIMESTAMP
                WHERE case_id = %s AND tool_run_id = %s
                RETURNING tool_run_id, case_id, tenant_id, tool_name, status, arguments,
                          result, idempotency_key, created_at, updated_at""",
-            (status, _json(result), case_id, tool_run_id), allow_missing=True,
+            lambda _tenant: (status, _json(result), case_id, tool_run_id),
+            allow_missing=True,
         )
         if row is None:
             raise RecordNotFound(f"tool run not found: {tool_run_id}")
@@ -174,14 +178,16 @@ class PostgresCaseStore:
 
     def create_approval(self, case_id: str, *, expected_version: int,
                         details: dict[str, Any], tenant_id: str | None = None) -> ApprovalRecord:
-        case = self._validate_version(case_id, expected_version, tenant_id)
-        row = self._write_one(
+        row = self._checked_write_one(
+            case_id, expected_version, tenant_id,
             """INSERT INTO approvals
                    (approval_id, case_id, tenant_id, status, details)
                VALUES (%s, %s, %s, %s, %s::jsonb)
                RETURNING approval_id, case_id, tenant_id, status, details, decision,
                          created_at, updated_at""",
-            (str(uuid4()), case_id, case.tenant_id, "pending", _json(details)),
+            lambda actual_tenant: (
+                str(uuid4()), case_id, actual_tenant, "pending", _json(details)
+            ),
         )
         return self._approval(row)
 
@@ -209,14 +215,15 @@ class PostgresCaseStore:
     def update_approval(self, case_id: str, approval_id: str, *, expected_version: int,
                         status: str, decision: dict[str, Any] | None = None,
                         tenant_id: str | None = None) -> ApprovalRecord:
-        self._validate_version(case_id, expected_version, tenant_id)
-        row = self._write_one(
+        row = self._checked_write_one(
+            case_id, expected_version, tenant_id,
             """UPDATE approvals SET status = %s, decision = %s::jsonb,
                       updated_at = CURRENT_TIMESTAMP
                WHERE case_id = %s AND approval_id = %s
                RETURNING approval_id, case_id, tenant_id, status, details, decision,
                          created_at, updated_at""",
-            (status, _json(decision), case_id, approval_id), allow_missing=True,
+            lambda _tenant: (status, _json(decision), case_id, approval_id),
+            allow_missing=True,
         )
         if row is None:
             raise RecordNotFound(f"approval not found: {approval_id}")
@@ -224,12 +231,14 @@ class PostgresCaseStore:
 
     def append_audit_entry(self, case_id: str, *, expected_version: int, action: str,
                            details: dict[str, Any], tenant_id: str | None = None) -> AuditEntry:
-        case = self._validate_version(case_id, expected_version, tenant_id)
-        row = self._write_one(
+        row = self._checked_write_one(
+            case_id, expected_version, tenant_id,
             """INSERT INTO audit_entries (audit_id, case_id, tenant_id, action, details)
                VALUES (%s, %s, %s, %s, %s::jsonb)
                RETURNING audit_id, case_id, tenant_id, action, details, created_at""",
-            (str(uuid4()), case_id, case.tenant_id, action, _json(details)),
+            lambda actual_tenant: (
+                str(uuid4()), case_id, actual_tenant, action, _json(details)
+            ),
         )
         return AuditEntry(str(row[0]), str(row[1]), row[2], row[3], deepcopy(row[4]), row[5])
 
@@ -241,14 +250,57 @@ class PostgresCaseStore:
         )
         return [AuditEntry(str(r[0]), str(r[1]), r[2], r[3], deepcopy(r[4]), r[5]) for r in rows]
 
-    def _validate_version(self, case_id: str, expected_version: int,
-                          tenant_id: str | None) -> CaseRecord:
-        case = self.get_case(case_id, tenant_id=tenant_id)
-        if case.version != expected_version:
-            raise VersionConflict(
-                f"case {case_id} version is {case.version}, expected {expected_version}"
-            )
-        return case
+    def _checked_write_one(
+        self,
+        case_id: str,
+        expected_version: int,
+        tenant_id: str | None,
+        sql: str,
+        params_for_tenant: Callable[[str], tuple[Any, ...]],
+        *,
+        allow_missing: bool = False,
+    ) -> tuple[Any, ...] | None:
+        lock_sql = """
+            SELECT tenant_id, version FROM cases
+            WHERE case_id = %s AND version = %s
+        """
+        lock_params: tuple[Any, ...] = (case_id, expected_version)
+        if tenant_id is not None:
+            lock_sql += " AND tenant_id = %s"
+            lock_params += (tenant_id,)
+        lock_sql += " FOR UPDATE"
+
+        with self._pool.connection() as connection:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(lock_sql, lock_params)
+                    case_row = cursor.fetchone()
+                    if case_row is None:
+                        cursor.execute(
+                            """SELECT tenant_id, version FROM cases
+                               WHERE case_id = %s FOR UPDATE""",
+                            (case_id,),
+                        )
+                        existing = cursor.fetchone()
+                        if existing is None:
+                            raise CaseNotFound(f"case not found: {case_id}")
+                        if tenant_id is not None and existing[0] != tenant_id:
+                            raise TenantMismatch(
+                                f"case {case_id} does not belong to tenant {tenant_id}"
+                            )
+                        raise VersionConflict(
+                            f"case {case_id} version is {existing[1]}, "
+                            f"expected {expected_version}"
+                        )
+                    cursor.execute(sql, params_for_tenant(case_row[0]))
+                    row = cursor.fetchone()
+                    if row is None and not allow_missing:
+                        raise RuntimeError("write returned no record")
+                connection.commit()
+                return row
+            except Exception:
+                connection.rollback()
+                raise
 
     def _raise_case_lookup(self, case_id: str, tenant_id: str | None) -> None:
         if tenant_id is not None:
