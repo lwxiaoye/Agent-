@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 
 class SettingsError(ValueError):
@@ -41,6 +42,9 @@ class Settings:
     app_port: int
     app_data_dir: Path
     database_path: Path
+    database_url: str
+    database_pool_min_size: int
+    database_pool_max_size: int
     flask_secret_key: str
     flask_debug: bool
     max_message_chars: int
@@ -101,6 +105,11 @@ class Settings:
             database_path=Path(
                 os.getenv("DATABASE_PATH", str(data_dir / "conversations.sqlite3"))
             ).expanduser(),
+            database_url=os.getenv(
+                "DATABASE_URL", "postgresql://agent:agent@127.0.0.1:5432/agent"
+            ),
+            database_pool_min_size=_positive_int("DATABASE_POOL_MIN_SIZE", 1),
+            database_pool_max_size=_positive_int("DATABASE_POOL_MAX_SIZE", 10),
             flask_secret_key=os.getenv("FLASK_SECRET_KEY", ""),
             flask_debug=_boolean("FLASK_DEBUG", False),
             max_message_chars=_positive_int("MAX_MESSAGE_CHARS", 4000),
@@ -134,6 +143,14 @@ class Settings:
             raise SettingsError(
                 "FLASK_SECRET_KEY must contain at least 16 characters in production"
             )
+        if self.database_pool_min_size > self.database_pool_max_size:
+            raise SettingsError(
+                "DATABASE_POOL_MIN_SIZE must not exceed DATABASE_POOL_MAX_SIZE"
+            )
+        if self.app_env == "production" and not self.database_url.startswith(
+            ("postgresql://", "postgresql+psycopg://")
+        ):
+            raise SettingsError("DATABASE_URL must use PostgreSQL in production")
         if not self.deepseek_base_url.startswith(("https://", "http://")):
             raise SettingsError("DEEPSEEK_BASE_URL must be an HTTP(S) URL")
         if not self.deepseek_model.strip():
@@ -158,8 +175,25 @@ class Settings:
         return replace(self, app_data_dir=data_dir, database_path=database_path)
 
     def __repr__(self) -> str:
+        database_url = self.database_url
+        parsed = urlsplit(database_url)
+        if parsed.password is not None:
+            username = parsed.username or ""
+            host = parsed.hostname or ""
+            if parsed.port is not None:
+                host = f"{host}:{parsed.port}"
+            database_url = urlunsplit(
+                (
+                    parsed.scheme,
+                    f"{username}:***@{host}",
+                    parsed.path,
+                    parsed.query,
+                    parsed.fragment,
+                )
+            )
         safe = {
             **self.__dict__,
+            "database_url": database_url,
             "deepseek_api_key": "***" if self.deepseek_api_key else "",
             "tavily_api_key": "***" if self.tavily_api_key else "",
         }

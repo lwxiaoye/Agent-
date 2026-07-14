@@ -1,0 +1,101 @@
+CREATE TABLE IF NOT EXISTS cases (
+    case_id UUID PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    customer_ref TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'new',
+    version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS case_events (
+    event_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    event_type TEXT NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS model_runs (
+    model_run_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    request JSONB NOT NULL DEFAULT '{}'::jsonb,
+    response JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS tool_runs (
+    tool_run_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    arguments JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result JSONB,
+    idempotency_key TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (idempotency_key IS NULL OR idempotency_key <> '')
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    decision JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS audit_entries (
+    audit_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    handoff_id UUID PRIMARY KEY,
+    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    tenant_id TEXT NOT NULL,
+    queue_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    context JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS ix_cases_tenant_state
+    ON cases (tenant_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_case_events_case_sequence
+    ON case_events (case_id, sequence);
+CREATE INDEX IF NOT EXISTS ix_case_events_tenant_case_created
+    ON case_events (tenant_id, case_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tool_runs_idempotency_key
+    ON tool_runs (idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_tool_runs_tenant_case
+    ON tool_runs (tenant_id, case_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_approvals_tenant_case
+    ON approvals (tenant_id, case_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_audit_entries_tenant_case
+    ON audit_entries (tenant_id, case_id, created_at);

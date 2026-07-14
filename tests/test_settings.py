@@ -8,7 +8,10 @@ from settings import Settings, SettingsError
 
 def test_settings_defaults_are_safe(monkeypatch, tmp_path):
     for key in list(os.environ):
-        if key.startswith(("OPENAI_", "DEEPSEEK_", "CHROMA_", "FLASK_", "APP_", "WEB_SEARCH_", "TAVILY_")):
+        if key.startswith((
+            "OPENAI_", "DEEPSEEK_", "CHROMA_", "FLASK_", "APP_",
+            "DATABASE_", "WEB_SEARCH_", "TAVILY_",
+        )):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
 
@@ -20,6 +23,9 @@ def test_settings_defaults_are_safe(monkeypatch, tmp_path):
     assert settings.chroma_host == "127.0.0.1"
     assert settings.chroma_port == 8000
     assert settings.database_path == tmp_path / "conversations.sqlite3"
+    assert settings.database_url == "postgresql://agent:agent@127.0.0.1:5432/agent"
+    assert settings.database_pool_min_size == 1
+    assert settings.database_pool_max_size == 10
     assert settings.max_message_chars == 4000
     assert settings.flask_debug is False
     assert settings.web_search_enabled is False
@@ -107,3 +113,32 @@ def test_web_search_rejects_more_than_three_results(monkeypatch, tmp_path):
 
     with pytest.raises(SettingsError, match="WEB_SEARCH_MAX_RESULTS"):
         Settings.from_env(load_file=False).validate()
+
+
+def test_database_pool_minimum_cannot_exceed_maximum(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DATABASE_POOL_MIN_SIZE", "5")
+    monkeypatch.setenv("DATABASE_POOL_MAX_SIZE", "4")
+
+    with pytest.raises(SettingsError, match="DATABASE_POOL_MIN_SIZE"):
+        Settings.from_env(load_file=False).validate()
+
+
+@pytest.mark.parametrize("database_url", ["sqlite:///agent.db", "mysql://localhost/agent"])
+def test_production_requires_postgresql_database_url(monkeypatch, tmp_path, database_url):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("FLASK_SECRET_KEY", "long-enough-secret")
+    monkeypatch.setenv("DATABASE_URL", database_url)
+
+    with pytest.raises(SettingsError, match="DATABASE_URL"):
+        Settings.from_env(load_file=False).validate()
+
+
+def test_production_accepts_postgresql_driver_url(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("FLASK_SECRET_KEY", "long-enough-secret")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://agent:secret@db/agent")
+
+    assert Settings.from_env(load_file=False).validate().app_env == "production"
