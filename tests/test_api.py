@@ -20,6 +20,9 @@ class FakeService:
 
 
 class FakeConversations:
+    def create_session(self, session_id=None):
+        return session_id or "00000000-0000-0000-0000-000000000002"
+
     def list_sessions(self):
         return [{"session_id": "00000000-0000-0000-0000-000000000001", "message_count": 1}]
 
@@ -101,6 +104,29 @@ def test_create_app_without_arguments_builds_default_app(monkeypatch):
 def test_create_app_rejects_partial_dependency_injection(tmp_path):
     with pytest.raises(TypeError, match="all dependencies"):
         create_app(_settings(tmp_path))
+
+
+def test_new_session_id_is_accepted_by_chat(tmp_path):
+    client = _client(tmp_path)
+
+    new_session = client.post("/api/new_session")
+    assert new_session.status_code == 200
+    session_id = new_session.get_json()["session_id"]
+
+    response = client.post(
+        "/api/chat",
+        json={"message": "iPhone cannot charge", "session_id": session_id},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["session_id"] == session_id
+
+
+def test_missing_route_remains_not_found(tmp_path):
+    response = _client(tmp_path).get("/favicon.ico")
+
+    assert response.status_code == 404
+    assert response.get_json()["error"]
 
 
 def _stub_default_dependencies(monkeypatch):

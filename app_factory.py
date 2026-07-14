@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
-from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, UnsupportedMediaType
+from werkzeug.exceptions import BadRequest, HTTPException, RequestEntityTooLarge, UnsupportedMediaType
 
 from conversation_repository import ConversationError, SQLiteConversationRepository
 from customer_service import CustomerService, DeepSeekClient
@@ -133,6 +133,10 @@ def create_app(
     @app.errorhandler(ConversationError)
     def conversation_error(error):
         return jsonify({"error": str(error)}), 400
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return jsonify({"error": error.description}), error.code
 
     @app.errorhandler(Exception)
     def internal_error(error):

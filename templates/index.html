@@ -1671,11 +1671,35 @@
         }
 
         // 创建新会话（无气泡引导，居中欢迎层由 DOM 提示）
-        function createNewSession() {
-            currentSessionId = 'web_' + Date.now();
+        async function createNewSession() {
+            currentSessionId = null;
             clearChatContainer();
-            refreshSessionList();
             updateComposerSendReady();
+
+            try {
+                const response = await fetch('/api/new_session', { method: 'POST' });
+                let data = {};
+                try {
+                    data = await response.json();
+                } catch (_ignore) { }
+                if (!response.ok) {
+                    throw new Error(
+                        typeof data.error === 'string'
+                            ? data.error
+                            : `HTTP ${response.status}: ${response.statusText}`
+                    );
+                }
+                if (typeof data.session_id !== 'string' || !data.session_id) {
+                    throw new Error('server did not return a session ID');
+                }
+                currentSessionId = data.session_id;
+                await refreshSessionList();
+            } catch (error) {
+                currentSessionId = null;
+                addSystemMessage('创建新会话失败: ' + error.message);
+            } finally {
+                updateComposerSendReady();
+            }
         }
 
         // 刷新会话列表
