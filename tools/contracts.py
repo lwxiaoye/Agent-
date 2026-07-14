@@ -1,0 +1,119 @@
+"""Immutable contracts for tools exposed to the agent harness."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from harness.state_machine import CaseState
+
+
+_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_VERSION_PATTERN = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+
+
+class RiskLevel(StrEnum):
+    """Risk classifications used by the policy engine."""
+
+    PASSTHROUGH = "passthrough"
+    READ = "read"
+    WRITE = "write"
+    FORBIDDEN = "forbidden"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    """Validated, immutable metadata and execution contract for one tool version."""
+
+    name: str
+    risk: RiskLevel
+    version: str = "1.0.0"
+    input_model: type[Any] | None = None
+    output_model: type[Any] | None = None
+    allowed_states: frozenset[CaseState] = field(
+        default_factory=lambda: frozenset(CaseState)
+    )
+    timeout_seconds: float = 30.0
+    max_retries: int | None = None
+    handler: Callable[..., Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _NAME_PATTERN.fullmatch(self.name):
+            raise ValueError("tool name must be a non-empty identifier")
+        if not isinstance(self.risk, RiskLevel):
+            raise ValueError("tool risk must be a RiskLevel")
+        if not isinstance(self.version, str) or not _VERSION_PATTERN.fullmatch(
+            self.version
+        ):
+            raise ValueError("tool version must use MAJOR.MINOR.PATCH integers")
+        if self.input_model is not None and not isinstance(self.input_model, type):
+            raise ValueError("input model must be a model type or None")
+        if self.output_model is not None and not isinstance(self.output_model, type):
+            raise ValueError("output model must be a model type or None")
+
+        try:
+            allowed_states = frozenset(self.allowed_states)
+        except TypeError as exc:
+            raise ValueError("allowed states must be an iterable of CaseState values") from exc
+        if any(not isinstance(state, CaseState) for state in allowed_states):
+            raise ValueError("allowed states must contain only CaseState values")
+        object.__setattr__(self, "allowed_states", allowed_states)
+
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("tool timeout must be a positive finite number")
+
+        expected_retries = 1 if self.risk is RiskLevel.READ else 0
+        retries = expected_retries if self.max_retries is None else self.max_retries
+        if (
+            isinstance(retries, bool)
+            or not isinstance(retries, int)
+            or retries != expected_retries
+        ):
+            raise ValueError(
+                f"{self.risk.value} tools require a retry count of "
+                f"{expected_retries}"
+            )
+        object.__setattr__(self, "max_retries", retries)
+
+        if self.handler is not None and not callable(self.handler):
+            raise ValueError("tool handler must be callable or None")
+
+    @classmethod
+    def metadata_only(
+        cls,
+        name: str,
+        risk: RiskLevel,
+        *,
+        version: str = "1.0.0",
+        input_model: type[Any] | None = None,
+        output_model: type[Any] | None = None,
+        allowed_states: Iterable[CaseState] | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int | None = None,
+    ) -> ToolDefinition:
+        """Build a definition without an execution handler for metadata checks."""
+
+        return cls(
+            name=name,
+            risk=risk,
+            version=version,
+            input_model=input_model,
+            output_model=output_model,
+            allowed_states=(
+                frozenset(CaseState)
+                if allowed_states is None
+                else frozenset(allowed_states)
+            ),
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            handler=None,
+        )
