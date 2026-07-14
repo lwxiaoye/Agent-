@@ -18,6 +18,7 @@ from harness.store import (
     RecordNotFound,
     TenantMismatch,
     VersionConflict,
+    freeze_json,
 )
 
 
@@ -125,6 +126,42 @@ def test_public_frozen_snapshot_remains_safe_when_written_to_store():
     nested.append("late mutation")
 
     assert store.list_events(case.case_id)[0].payload["nested"] == ()
+
+
+def test_frozen_json_internal_slot_cannot_be_rebound():
+    snapshot = FrozenJsonMapping({"safe": True})
+
+    with pytest.raises(AttributeError):
+        snapshot._values = {"unsafe": []}
+
+
+def test_freeze_json_revalidates_extremely_tampered_frozen_instance():
+    snapshot = FrozenJsonMapping({"safe": True})
+    mutable = []
+    object.__setattr__(snapshot, "_values", {"nested": mutable})
+
+    repaired = freeze_json(snapshot)
+    mutable.append("late mutation")
+
+    assert repaired == {"nested": ()}
+    assert repaired is not snapshot
+    with pytest.raises(TypeError):
+        repaired["nested"][0] = "mutated"
+
+
+@pytest.mark.parametrize("invalid", (float("nan"), {"not-json"}))
+def test_store_rejects_invalid_extremely_tampered_frozen_instance(invalid):
+    snapshot = FrozenJsonMapping({"safe": True})
+    object.__setattr__(snapshot, "_values", {"invalid": invalid})
+    store = InMemoryCaseStore()
+    case = store.create_case(tenant_id="demo", customer_ref="customer-1")
+
+    with pytest.raises(InvalidPayload):
+        freeze_json(snapshot)
+    with pytest.raises(InvalidPayload):
+        store.append_event(
+            case.case_id, expected_version=0, event_type="message", payload=snapshot
+        )
 
 
 def _invalid_payloads():

@@ -58,13 +58,10 @@ class FrozenJsonMapping(Mapping[str, Any]):
         frozen = freeze_json(values)
         if not isinstance(frozen, FrozenJsonMapping):
             raise InvalidPayload("FrozenJsonMapping requires a JSON object")
-        self._values = MappingProxyType(dict(frozen._values))
+        object.__setattr__(self, "_values", MappingProxyType(dict(frozen._values)))
 
-    @classmethod
-    def _from_frozen(cls, values: dict[str, Any]) -> "FrozenJsonMapping":
-        instance = object.__new__(cls)
-        instance._values = MappingProxyType(values.copy())
-        return instance
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("FrozenJsonMapping is immutable")
 
     def __getitem__(self, key: str) -> Any:
         return self._values[key]
@@ -85,11 +82,15 @@ class FrozenJsonMapping(Mapping[str, Any]):
 JsonValue: TypeAlias = JsonScalar | FrozenJsonMapping | tuple["JsonValue", ...]
 
 
+def _frozen_json_mapping(values: dict[str, JsonValue]) -> FrozenJsonMapping:
+    instance = object.__new__(FrozenJsonMapping)
+    object.__setattr__(instance, "_values", MappingProxyType(values.copy()))
+    return instance
+
+
 def freeze_json(value: Any, *, _active: set[int] | None = None) -> JsonValue:
     """Validate and recursively freeze a JSON value."""
 
-    if isinstance(value, FrozenJsonMapping):
-        return value
     if value is None or isinstance(value, (str, bool)):
         return value
     if isinstance(value, int):
@@ -113,7 +114,7 @@ def freeze_json(value: Any, *, _active: set[int] | None = None) -> JsonValue:
                 if not isinstance(key, str):
                     raise InvalidPayload("JSON object keys must be strings")
                 frozen[key] = freeze_json(item, _active=active)
-            return FrozenJsonMapping._from_frozen(frozen)
+            return _frozen_json_mapping(frozen)
         return tuple(freeze_json(item, _active=active) for item in value)
     finally:
         active.remove(identity)
