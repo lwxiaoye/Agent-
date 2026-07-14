@@ -139,18 +139,46 @@ class Settings:
         )
 
     def validate(self) -> "Settings":
+        if self.app_env not in {"development", "test", "production"}:
+            raise SettingsError("APP_ENV must be development, test, or production")
         if self.app_env == "production" and len(self.flask_secret_key) < 16:
             raise SettingsError(
                 "FLASK_SECRET_KEY must contain at least 16 characters in production"
             )
+        if (
+            isinstance(self.database_pool_min_size, bool)
+            or not isinstance(self.database_pool_min_size, int)
+            or self.database_pool_min_size <= 0
+        ):
+            raise SettingsError("DATABASE_POOL_MIN_SIZE must be a positive integer")
+        if (
+            isinstance(self.database_pool_max_size, bool)
+            or not isinstance(self.database_pool_max_size, int)
+            or self.database_pool_max_size <= 0
+        ):
+            raise SettingsError("DATABASE_POOL_MAX_SIZE must be a positive integer")
         if self.database_pool_min_size > self.database_pool_max_size:
             raise SettingsError(
                 "DATABASE_POOL_MIN_SIZE must not exceed DATABASE_POOL_MAX_SIZE"
             )
-        if self.app_env == "production" and not self.database_url.startswith(
-            ("postgresql://", "postgresql+psycopg://")
-        ):
-            raise SettingsError("DATABASE_URL must use PostgreSQL in production")
+        if self.app_env == "production":
+            try:
+                database = urlsplit(self.database_url)
+                port = database.port
+            except ValueError as exc:
+                raise SettingsError("DATABASE_URL must be a valid PostgreSQL URL") from exc
+            database_name = database.path.removeprefix("/")
+            if (
+                database.scheme != "postgresql"
+                or not database.hostname
+                or not database_name
+                or database.fragment
+                or any(character.isspace() for character in self.database_url)
+                or (port is not None and port <= 0)
+            ):
+                raise SettingsError(
+                    "DATABASE_URL must be a valid postgresql:// URL in production"
+                )
         if not self.deepseek_base_url.startswith(("https://", "http://")):
             raise SettingsError("DEEPSEEK_BASE_URL must be an HTTP(S) URL")
         if not self.deepseek_model.strip():

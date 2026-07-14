@@ -1,12 +1,22 @@
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import re
 
 import pytest
 
 from harness.state_machine import CaseState
-from harness.store import CaseNotFound, InMemoryCaseStore, TenantMismatch, VersionConflict
+from harness.store import (
+    CaseNotFound,
+    IdempotencyConflict,
+    InMemoryCaseStore,
+    InvalidPayload,
+    RecordConflict,
+    TenantMismatch,
+    VersionConflict,
+)
 
 
 def test_events_are_append_only_and_advance_version():
@@ -48,10 +58,163 @@ def test_records_and_nested_payloads_are_defensive_copies():
     store.append_event(case.case_id, expected_version=0, event_type="message", payload=payload)
     payload["nested"]["items"].append("caller mutation")
 
-    returned = store.list_events(case.case_id)
-    returned[0].payload["nested"]["items"].append("returned mutation")
+    assert store.list_events(case.case_id)[0].payload == {
+        "nested": {"items": ("original",)}
+    }
 
-    assert store.list_events(case.case_id)[0].payload == {"nested": {"items": ["original"]}}
+
+def test_returned_json_snapshots_are_recursively_immutable_and_deepcopyable():
+    store = InMemoryCaseStore()
+    case = store.create_case(tenant_id="demo", customer_ref="customer-1")
+    store.append_event(
+        case.case_id, expected_version=0, event_type="message",
+        payload={"nested": {"items": ["original"]}},
+    )
+    payload = store.list_events(case.case_id)[0].payload
+
+    with pytest.raises(TypeError):
+        payload["nested"] = {}
+    with pytest.raises(TypeError):
+        payload["nested"]["items"][0] = "mutated"
+    assert deepcopy(payload) is payload
+
+
+def _invalid_payloads():
+    cycle = {}
+    cycle["self"] = cycle
+    return (
+        {"value": datetime.now(timezone.utc)},
+        {"value": {"not-json"}},
+        {"value": float("nan")},
+        {"value": float("inf")},
+        {1: "non-string key"},
+        cycle,
+    )
+
+
+@pytest.mark.parametrize("payload", _invalid_payloads())
+@pytest.mark.parametrize("backend", ("memory", "postgres"))
+def test_stores_consistently_reject_invalid_json_payloads(payload, backend):
+    if backend == "memory":
+        store = InMemoryCaseStore()
+        case_id = store.create_case(
+            tenant_id="demo", customer_ref="customer-1"
+        ).case_id
+    else:
+        from harness.postgres_store import PostgresCaseStore
+
+        store = PostgresCaseStore(TransactionAwarePool())
+        case_id = "case-1"
+
+    with pytest.raises(InvalidPayload):
+        store.create_tool_run(
+            case_id, expected_version=0, tool_name="lookup", arguments=payload
+        )
+
+
+def test_invalid_json_is_rejected_before_version_lookup_in_both_stores():
+    memory = InMemoryCaseStore()
+    case = memory.create_case(tenant_id="demo", customer_ref="customer-1")
+    from harness.postgres_store import PostgresCaseStore
+
+    stores = ((memory, case.case_id), (PostgresCaseStore(TransactionAwarePool()), "case-1"))
+    for store, case_id in stores:
+        with pytest.raises(InvalidPayload):
+            store.create_tool_run(
+                case_id, expected_version=999, tool_name="lookup",
+                arguments={"invalid": float("nan")},
+            )
+
+
+def test_in_memory_idempotency_key_is_global_and_concurrency_safe():
+    store = InMemoryCaseStore()
+    first = store.create_case(tenant_id="tenant-a", customer_ref="customer-1")
+    second = store.create_case(tenant_id="tenant-b", customer_ref="customer-2")
+
+    def create(case_id):
+        try:
+            store.create_tool_run(
+                case_id, expected_version=0, tool_name="lookup", arguments={},
+                idempotency_key="global-key",
+            )
+            return "ok"
+        except IdempotencyConflict:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, (first.case_id, second.case_id)))
+
+    assert sorted(results) == ["conflict", "ok"]
+
+
+@pytest.mark.parametrize("backend", ("memory", "postgres"))
+def test_stores_consistently_reject_empty_idempotency_key(backend):
+    if backend == "memory":
+        store = InMemoryCaseStore()
+        case_id = store.create_case(
+            tenant_id="demo", customer_ref="customer-1"
+        ).case_id
+    else:
+        from harness.postgres_store import PostgresCaseStore
+
+        store = PostgresCaseStore(TransactionAwarePool())
+        case_id = "case-1"
+
+    with pytest.raises(ValueError, match="idempotency"):
+        store.create_tool_run(
+            case_id, expected_version=0, tool_name="lookup", arguments={},
+            idempotency_key="",
+        )
+
+
+@pytest.mark.parametrize(
+    ("record_type", "terminal_status"),
+    (("tool", "succeeded"), ("approval", "approved")),
+)
+def test_in_memory_child_record_can_only_leave_pending_once(record_type, terminal_status):
+    store = InMemoryCaseStore()
+    case = store.create_case(tenant_id="demo", customer_ref="customer-1")
+    if record_type == "tool":
+        record = store.create_tool_run(
+            case.case_id, expected_version=0, tool_name="lookup", arguments={}
+        )
+        update = lambda value: store.update_tool_run(
+            case.case_id, record.tool_run_id, expected_version=0,
+            status=terminal_status, result={"winner": value},
+        )
+        get = lambda: store.get_tool_run(case.case_id, record.tool_run_id)
+    else:
+        record = store.create_approval(case.case_id, expected_version=0, details={})
+        update = lambda value: store.update_approval(
+            case.case_id, record.approval_id, expected_version=0,
+            status=terminal_status, decision={"winner": value},
+        )
+        get = lambda: store.get_approval(case.case_id, record.approval_id)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(update, value) for value in ("first", "second")]
+    outcomes = []
+    for future in futures:
+        try:
+            future.result()
+            outcomes.append("ok")
+        except RecordConflict:
+            outcomes.append("conflict")
+
+    assert sorted(outcomes) == ["conflict", "ok"]
+    saved = get()
+    snapshot = saved.result if record_type == "tool" else saved.decision
+    assert snapshot["winner"] in {"first", "second"}
+
+
+def test_in_memory_child_id_collision_is_a_domain_conflict(monkeypatch):
+    monkeypatch.setattr("harness.store.uuid4", lambda: "fixed-id")
+    store = InMemoryCaseStore()
+    case = store.create_case(tenant_id="demo", customer_ref="customer-1")
+    store.create_approval(case.case_id, expected_version=0, details={})
+
+    with pytest.raises(RecordConflict):
+        store.create_approval(case.case_id, expected_version=0, details={})
 
 
 def test_non_event_writes_check_but_do_not_advance_version():
@@ -208,7 +371,11 @@ class _ConnectionContext:
     def __enter__(self):
         return self.connection
 
-    def __exit__(self, *args):
+    def __exit__(self, exc_type, *args):
+        if exc_type is None:
+            self.connection.commit()
+        else:
+            self.connection.rollback()
         return False
 
 
@@ -276,16 +443,37 @@ class TransactionCursor:
             else:
                 self._result = self.connection.pool.diagnosis_result
         elif normalized.startswith(("INSERT INTO", "UPDATE tool_runs", "UPDATE approvals")):
+            if self.connection.pool.dml_error is not None:
+                raise self.connection.pool.dml_error
             if self.connection.pool.fail_dml:
                 raise RuntimeError("child write failed")
+            if self.connection.pool.return_no_row:
+                self._result = None
+                return
             if "tool_runs" in normalized:
+                arguments = json.loads(params[5]) if normalized.startswith("INSERT") else {}
+                result = (
+                    json.loads(params[1])
+                    if normalized.startswith("UPDATE") and params[1] is not None
+                    else None
+                )
                 self._result = (
-                    "tool-1", "case-1", "demo", "lookup", "pending", {}, None,
+                    "tool-1", "case-1", "demo", "lookup",
+                    params[0] if normalized.startswith("UPDATE") else "pending",
+                    arguments, result,
                     None, now, now,
                 )
             elif "approvals" in normalized:
+                details = json.loads(params[4]) if normalized.startswith("INSERT") else {}
+                decision = (
+                    json.loads(params[1])
+                    if normalized.startswith("UPDATE") and params[1] is not None
+                    else None
+                )
                 self._result = (
-                    "approval-1", "case-1", "demo", "pending", {}, None, now, now,
+                    "approval-1", "case-1", "demo",
+                    params[0] if normalized.startswith("UPDATE") else "pending",
+                    details, decision, now, now,
                 )
             else:
                 self._result = ("audit-1", "case-1", "demo", "action", {}, now)
@@ -313,11 +501,14 @@ class TransactionConnection:
 
 class TransactionAwarePool:
     def __init__(self, *, case_version=0, lock_result=("demo", 0),
-                 diagnosis_result=("demo", 0), fail_dml=False):
+                 diagnosis_result=("demo", 0), fail_dml=False,
+                 dml_error=None, return_no_row=False):
         self.case_version = case_version
         self.lock_result = lock_result
         self.diagnosis_result = diagnosis_result
         self.fail_dml = fail_dml
+        self.dml_error = dml_error
+        self.return_no_row = return_no_row
         self.connections = []
         self.executions = []
 
@@ -380,6 +571,76 @@ def test_postgres_non_event_write_rolls_back_child_dml_failure(operation):
     assert len(pool.connections) == 1
     assert pool.connections[0].commits == 0
     assert pool.connections[0].rollbacks == 1
+
+
+class FakeUniqueViolation(Exception):
+    sqlstate = "23505"
+
+    class diag:
+        constraint_name = "uq_tool_runs_idempotency_key"
+
+
+class FakeApprovalPrimaryKeyViolation(Exception):
+    sqlstate = "23505"
+
+    class diag:
+        constraint_name = "approvals_pkey"
+
+
+def test_postgres_maps_only_idempotency_unique_violation_to_domain_error():
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool(dml_error=FakeUniqueViolation("duplicate"))
+
+    with pytest.raises(IdempotencyConflict):
+        PostgresCaseStore(pool).create_tool_run(
+            "case-1", expected_version=0, tool_name="lookup", arguments={},
+            idempotency_key="duplicate-key",
+        )
+
+    assert pool.connections[0].rollbacks == 1
+
+
+def test_postgres_maps_generated_child_id_collision_to_record_conflict():
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool(
+        dml_error=FakeApprovalPrimaryKeyViolation("duplicate approval id")
+    )
+
+    with pytest.raises(RecordConflict):
+        PostgresCaseStore(pool).create_approval(
+            "case-1", expected_version=0, details={}
+        )
+
+
+def test_postgres_tool_run_serializes_and_returns_frozen_json_snapshot():
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool()
+    record = PostgresCaseStore(pool).create_tool_run(
+        "case-1", expected_version=0, tool_name="lookup",
+        arguments={"nested": {"items": ["serial-1"]}},
+    )
+
+    serialized = pool.executions[1][2][5]
+    assert json.loads(serialized) == {"nested": {"items": ["serial-1"]}}
+    with pytest.raises(TypeError):
+        record.arguments["nested"]["items"][0] = "mutated"
+    assert deepcopy(record.arguments) is record.arguments
+
+
+@pytest.mark.parametrize("operation", ("update_tool_run", "update_approval"))
+def test_postgres_child_update_uses_pending_cas_and_maps_zero_rows(operation):
+    from harness.postgres_store import PostgresCaseStore
+
+    pool = TransactionAwarePool(return_no_row=True)
+
+    with pytest.raises(RecordConflict):
+        _invoke_non_event_write(PostgresCaseStore(pool), operation)
+
+    dml_sql = pool.executions[1][1]
+    assert "status = 'pending'" in dml_sql
 
 
 def test_postgres_append_event_is_parameterized_and_atomic():
@@ -454,3 +715,21 @@ def test_migration_defines_auditable_schema_without_cascade_deletes():
     assert "CREATE INDEX IF NOT EXISTS ix_cases_tenant_state" in sql
     assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_case_events_case_sequence" in sql
     assert "ON DELETE CASCADE" not in sql.upper()
+    assert re.search(
+        r"UNIQUE\s*\(\s*case_id\s*,\s*tenant_id\s*\)", sql, re.IGNORECASE
+    )
+    for table in (
+        "case_events", "messages", "model_runs", "tool_runs",
+        "approvals", "audit_entries", "handoffs",
+    ):
+        table_sql = re.search(
+            rf"CREATE TABLE IF NOT EXISTS {table}\s*\((.*?)\);",
+            sql, re.IGNORECASE | re.DOTALL,
+        ).group(1)
+        assert re.search(
+            r"FOREIGN KEY\s*\(\s*case_id\s*,\s*tenant_id\s*\)\s*"
+            r"REFERENCES cases\s*\(\s*case_id\s*,\s*tenant_id\s*\)\s*"
+            r"ON DELETE (?:RESTRICT|NO ACTION)",
+            table_sql,
+            re.IGNORECASE,
+        ), table

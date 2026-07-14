@@ -5,44 +5,58 @@ CREATE TABLE IF NOT EXISTS cases (
     state TEXT NOT NULL DEFAULT 'new',
     version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_cases_case_tenant UNIQUE (case_id, tenant_id)
 );
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_cases_case_tenant') THEN
+        ALTER TABLE cases ADD CONSTRAINT uq_cases_case_tenant UNIQUE (case_id, tenant_id);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS case_events (
     event_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
     event_type TEXT NOT NULL,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_case_events_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
     message_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_messages_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS model_runs (
     model_run_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     model TEXT NOT NULL,
     status TEXT NOT NULL,
     request JSONB NOT NULL DEFAULT '{}'::jsonb,
     response JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_model_runs_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS tool_runs (
     tool_run_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -51,39 +65,79 @@ CREATE TABLE IF NOT EXISTS tool_runs (
     idempotency_key TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CHECK (idempotency_key IS NULL OR idempotency_key <> '')
+    CHECK (idempotency_key IS NULL OR idempotency_key <> ''),
+    CONSTRAINT fk_tool_runs_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
     approval_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     status TEXT NOT NULL,
     details JSONB NOT NULL DEFAULT '{}'::jsonb,
     decision JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_approvals_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS audit_entries (
     audit_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     action TEXT NOT NULL,
     details JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_audit_entries_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS handoffs (
     handoff_id UUID PRIMARY KEY,
-    case_id UUID NOT NULL REFERENCES cases(case_id) ON DELETE RESTRICT,
+    case_id UUID NOT NULL,
     tenant_id TEXT NOT NULL,
     queue_name TEXT NOT NULL,
     status TEXT NOT NULL,
     context JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_handoffs_case_tenant FOREIGN KEY (case_id, tenant_id)
+        REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT
 );
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_case_events_case_tenant') THEN
+        ALTER TABLE case_events ADD CONSTRAINT fk_case_events_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_messages_case_tenant') THEN
+        ALTER TABLE messages ADD CONSTRAINT fk_messages_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_model_runs_case_tenant') THEN
+        ALTER TABLE model_runs ADD CONSTRAINT fk_model_runs_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_tool_runs_case_tenant') THEN
+        ALTER TABLE tool_runs ADD CONSTRAINT fk_tool_runs_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_approvals_case_tenant') THEN
+        ALTER TABLE approvals ADD CONSTRAINT fk_approvals_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_audit_entries_case_tenant') THEN
+        ALTER TABLE audit_entries ADD CONSTRAINT fk_audit_entries_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_handoffs_case_tenant') THEN
+        ALTER TABLE handoffs ADD CONSTRAINT fk_handoffs_case_tenant
+            FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS ix_cases_tenant_state
     ON cases (tenant_id, state);

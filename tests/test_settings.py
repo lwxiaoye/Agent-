@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -141,4 +142,42 @@ def test_production_accepts_postgresql_driver_url(monkeypatch, tmp_path):
     monkeypatch.setenv("FLASK_SECRET_KEY", "long-enough-secret")
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://agent:secret@db/agent")
 
-    assert Settings.from_env(load_file=False).validate().app_env == "production"
+    with pytest.raises(SettingsError, match="DATABASE_URL"):
+        Settings.from_env(load_file=False).validate()
+
+
+@pytest.mark.parametrize("app_env", ["prod", "staging", "unknown", ""])
+def test_settings_reject_unknown_app_environment(monkeypatch, tmp_path, app_env):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", app_env)
+
+    with pytest.raises(SettingsError, match="APP_ENV"):
+        Settings.from_env(load_file=False).validate()
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    [
+        "postgresql:///agent",
+        "postgresql://localhost",
+        "postgresql://",
+        "postgresql://local host/agent",
+        "not a url",
+    ],
+)
+def test_production_rejects_malformed_postgresql_url(monkeypatch, tmp_path, database_url):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("FLASK_SECRET_KEY", "long-enough-secret")
+    monkeypatch.setenv("DATABASE_URL", database_url)
+
+    with pytest.raises(SettingsError, match="DATABASE_URL"):
+        Settings.from_env(load_file=False).validate()
+
+
+def test_settings_pool_sizes_reject_bool_values(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    settings = Settings.from_env(load_file=False)
+
+    with pytest.raises(SettingsError, match="DATABASE_POOL_MIN_SIZE"):
+        replace(settings, database_pool_min_size=True).validate()
