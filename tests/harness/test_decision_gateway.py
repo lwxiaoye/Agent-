@@ -1,0 +1,156 @@
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from harness.decision_gateway import DecisionGateway, DecisionRejected
+from harness.envelopes import ContextEnvelope, DecisionEnvelope, DecisionKind, EvidenceRef
+
+
+def _context(**overrides):
+    values = {
+        "case_id": "case-1",
+        "state": "diagnosing",
+        "customer_message": "无法充电",
+        "allowed_decisions": (
+            DecisionKind.ASK_CLARIFICATION,
+            DecisionKind.PROPOSE_TOOL,
+        ),
+        "allowed_tools": ("lookup_warranty",),
+        "evidence": (EvidenceRef(id="ev-1", source="manual"),),
+    }
+    values.update(overrides)
+    return ContextEnvelope.model_validate(values)
+
+
+def _decision(**overrides):
+    values = {
+        "decision": "ask_clarification",
+        "arguments": {},
+        "evidence_ids": [],
+        "confidence": 0.9,
+        "user_message": "请提供序列号。",
+    }
+    values.update(overrides)
+    return DecisionEnvelope.model_validate(values)
+
+
+_DEFAULT = object()
+
+
+def _assert_code(code, *, context=_DEFAULT, decision=_DEFAULT, remaining=1):
+    with pytest.raises(DecisionRejected) as caught:
+        DecisionGateway().accept(
+            _context() if context is _DEFAULT else context,
+            _decision() if decision is _DEFAULT else decision,
+            remaining_tool_calls=remaining,
+        )
+    assert caught.value.code == code
+    return caught.value
+
+
+def test_gateway_accepts_decision_and_reports_no_budget_consumption():
+    accepted = DecisionGateway().accept(
+        _context(), _decision(), remaining_tool_calls=0
+    )
+
+    assert accepted.decision.decision is DecisionKind.ASK_CLARIFICATION
+    assert accepted.tool_calls_consumed == 0
+    assert accepted.remaining_tool_calls == 0
+    with pytest.raises(FrozenInstanceError):
+        accepted.remaining_tool_calls = 9
+
+
+def test_gateway_accepts_allowed_tool_and_consumes_one_budget_unit():
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="lookup_warranty",
+        evidence_ids=["ev-1"],
+    )
+
+    accepted = DecisionGateway().accept(
+        _context(), decision, remaining_tool_calls=2
+    )
+
+    assert accepted.tool_calls_consumed == 1
+    assert accepted.remaining_tool_calls == 1
+
+
+def test_gateway_rejects_state_forbidden_decision():
+    _assert_code(
+        "state_forbidden",
+        context=_context(allowed_decisions=(DecisionKind.ESCALATE,)),
+    )
+
+
+def test_gateway_rejects_forbidden_tool():
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="delete_account",
+        evidence_ids=["ev-1"],
+    )
+    _assert_code("tool_forbidden", decision=decision)
+
+
+def test_gateway_rejects_unknown_evidence():
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="lookup_warranty",
+        evidence_ids=["ev-secret-999"],
+    )
+    error = _assert_code("unknown_evidence", decision=decision)
+    assert "ev-secret-999" not in str(error)
+
+
+def test_gateway_rejects_tool_when_budget_exhausted_only():
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="lookup_warranty",
+        evidence_ids=["ev-1"],
+    )
+    _assert_code("budget_exhausted", decision=decision, remaining=0)
+
+    accepted = DecisionGateway().accept(_context(), _decision(), remaining_tool_calls=-9)
+    assert accepted.tool_calls_consumed == 0
+
+
+def test_gateway_rejects_low_confidence_and_validates_threshold():
+    _assert_code("low_confidence", decision=_decision(confidence=0.69))
+
+    with pytest.raises(ValueError):
+        DecisionGateway(minimum_confidence=1.1)
+
+
+def test_gateway_rejects_protected_arguments_even_when_validation_was_bypassed():
+    forged = DecisionEnvelope.model_construct(
+        decision=DecisionKind.ASK_CLARIFICATION,
+        tool_name=None,
+        arguments={"nested": {"password": "do-not-leak"}},
+        evidence_ids=(),
+        confidence=0.9,
+        user_message="x",
+    )
+    error = _assert_code("protected_argument", decision=forged)
+    assert "do-not-leak" not in str(error)
+
+
+@pytest.mark.parametrize("damaged", [None, object(), {"decision": "bad"}])
+def test_gateway_fails_closed_for_invalid_decisions(damaged):
+    _assert_code("invalid_decision", decision=damaged)
+
+
+def test_gateway_fails_closed_for_damaged_context_without_attribute_errors():
+    _assert_code("invalid_decision", context=object())
+
+
+def test_gateway_revalidates_context_constructed_without_pydantic_checks():
+    damaged = ContextEnvelope.model_construct(
+        case_id="case-1",
+        state="not-a-state",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
+        allowed_tools=(),
+        known_fields={},
+        evidence=(),
+    )
+
+    _assert_code("invalid_decision", context=damaged)
