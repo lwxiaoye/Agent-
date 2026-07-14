@@ -1,3 +1,5 @@
+import json
+
 from pydantic import ValidationError
 import pytest
 
@@ -9,6 +11,7 @@ from harness.envelopes import (
     PROTECTED_ARGUMENTS,
     TurnResult,
 )
+from harness.state_machine import CaseState
 
 
 def test_tool_proposal_accepts_one_allowed_candidate():
@@ -181,3 +184,150 @@ def test_mutable_defaults_are_not_shared():
     first.citations.append("evidence-1")
 
     assert second.citations == []
+
+
+def test_decision_arguments_are_deeply_immutable_after_validation():
+    decision = DecisionEnvelope.model_validate(
+        {
+            "decision": "propose_tool",
+            "tool_name": "create_repair_ticket",
+            "arguments": {"details": {"symptoms": ["no_power"]}},
+            "evidence_ids": ["warranty-1"],
+            "confidence": 0.9,
+            "user_message": "准备创建维修工单。",
+        }
+    )
+
+    with pytest.raises(TypeError):
+        decision.arguments["tenant_id"] = "forged"
+    with pytest.raises(TypeError):
+        decision.arguments["details"]["tenant_id"] = "forged"
+    with pytest.raises(AttributeError):
+        decision.arguments["details"]["symptoms"].append("forged")
+    with pytest.raises(ValidationError):
+        decision.arguments = {"tenant_id": "forged"}
+
+
+def test_decision_evidence_ids_are_immutable_after_validation():
+    decision = DecisionEnvelope.model_validate(
+        {
+            "decision": "answer_with_evidence",
+            "arguments": {},
+            "evidence_ids": ["article-1"],
+            "confidence": 0.9,
+            "user_message": "请参考诊断说明。",
+        }
+    )
+
+    with pytest.raises(AttributeError):
+        decision.evidence_ids.append("forged")
+    with pytest.raises(ValidationError):
+        decision.evidence_ids = ("forged",)
+
+
+def test_immutable_decision_containers_dump_as_json_collections_without_warnings():
+    decision = DecisionEnvelope.model_validate(
+        {
+            "decision": "propose_tool",
+            "tool_name": "create_repair_ticket",
+            "arguments": {"details": {"symptoms": ["no_power"]}},
+            "evidence_ids": ["warranty-1"],
+            "confidence": 0.9,
+            "user_message": "准备创建维修工单。",
+        }
+    )
+
+    dumped = decision.model_dump()
+    json_dumped = json.loads(decision.model_dump_json())
+
+    assert dumped["arguments"] == {
+        "details": {"symptoms": ["no_power"]},
+    }
+    assert dumped["evidence_ids"] == ["warranty-1"]
+    assert json_dumped["arguments"] == dumped["arguments"]
+    assert json_dumped["evidence_ids"] == dumped["evidence_ids"]
+
+
+@pytest.mark.parametrize(
+    ("model", "payload"),
+    [
+        (
+            EvidenceRef,
+            {"id": "device-1", "source": "registry", "unexpected": True},
+        ),
+        (
+            ContextEnvelope,
+            {
+                "case_id": "case-1",
+                "state": "new",
+                "customer_message": "设备无法开机。",
+                "allowed_decisions": ["ask_clarification"],
+                "allowed_tools": [],
+                "unexpected": True,
+            },
+        ),
+        (
+            DecisionEnvelope,
+            {
+                "decision": "ask_clarification",
+                "confidence": 0.5,
+                "user_message": "请补充序列号。",
+                "unexpected": True,
+            },
+        ),
+        (
+            TurnResult,
+            {
+                "case_id": "case-1",
+                "state": "new",
+                "message": "请补充序列号。",
+                "unexpected": True,
+            },
+        ),
+    ],
+)
+def test_envelopes_reject_unknown_fields(model, payload):
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        model.model_validate(payload)
+
+
+def test_state_fields_parse_valid_case_state_strings():
+    context = ContextEnvelope.model_validate(
+        {
+            "case_id": "case-1",
+            "state": "diagnosing",
+            "customer_message": "设备无法开机。",
+            "allowed_decisions": ["ask_clarification"],
+            "allowed_tools": [],
+        }
+    )
+    result = TurnResult.model_validate(
+        {
+            "case_id": "case-1",
+            "state": "resolved",
+            "message": "问题已解决。",
+        }
+    )
+
+    assert context.state is CaseState.DIAGNOSING
+    assert result.state is CaseState.RESOLVED
+
+
+@pytest.mark.parametrize("model", [ContextEnvelope, TurnResult])
+def test_state_fields_reject_unknown_states(model):
+    payload = {
+        "case_id": "case-1",
+        "state": "invented_state",
+        "message": "状态未知。",
+    }
+    if model is ContextEnvelope:
+        payload = {
+            "case_id": "case-1",
+            "state": "invented_state",
+            "customer_message": "设备无法开机。",
+            "allowed_decisions": ["ask_clarification"],
+            "allowed_tools": [],
+        }
+
+    with pytest.raises(ValidationError):
+        model.model_validate(payload)

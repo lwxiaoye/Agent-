@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from enum import Enum
+from types import MappingProxyType
+from typing import Mapping
 
 
 class CaseState(str, Enum):
@@ -28,7 +30,7 @@ class InvalidTransition(ValueError):
 class CaseStateMachine:
     """Validate case-state changes against an explicit adjacency map."""
 
-    _TRANSITIONS: dict[CaseState, frozenset[CaseState]] = {
+    _TRANSITIONS: Mapping[CaseState, frozenset[CaseState]] = MappingProxyType({
         CaseState.NEW: frozenset({CaseState.COLLECTING_CONTEXT}),
         CaseState.COLLECTING_CONTEXT: frozenset({CaseState.DIAGNOSING}),
         CaseState.DIAGNOSING: frozenset(
@@ -44,11 +46,15 @@ class CaseStateMachine:
         CaseState.RESOLVED: frozenset(),
         CaseState.ESCALATED: frozenset(),
         CaseState.FAILED: frozenset(),
-    }
+    })
 
     def transition(self, current: CaseState, target: CaseState) -> CaseState:
         """Return *target* when the requested transition is allowed."""
 
+        if not isinstance(current, CaseState) or not isinstance(target, CaseState):
+            raise InvalidTransition(
+                f"case transitions require CaseState values: {current!r} -> {target!r}"
+            )
         if target not in self._TRANSITIONS[current]:
             raise InvalidTransition(
                 f"invalid case transition: {current.value} -> {target.value}"

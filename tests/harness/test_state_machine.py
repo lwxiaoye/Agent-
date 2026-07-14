@@ -58,3 +58,30 @@ def test_invalid_transition_reports_the_rejected_edge():
             CaseState.REPAIR_PROPOSED,
             CaseState.REPAIR_SUBMITTING,
         )
+
+
+def test_transition_mapping_cannot_be_rewritten_to_skip_approval():
+    with pytest.raises(TypeError):
+        CaseStateMachine._TRANSITIONS[CaseState.REPAIR_PROPOSED] = frozenset(
+            {CaseState.REPAIR_SUBMITTING}
+        )
+
+    with pytest.raises(InvalidTransition):
+        CaseStateMachine().transition(
+            CaseState.REPAIR_PROPOSED,
+            CaseState.REPAIR_SUBMITTING,
+        )
+
+
+@pytest.mark.parametrize(
+    ("current", "target"),
+    [
+        ("new", CaseState.COLLECTING_CONTEXT),
+        (CaseState.NEW, "collecting_context"),
+        ("unknown", "also_unknown"),
+        (None, CaseState.NEW),
+    ],
+)
+def test_transition_rejects_non_case_state_inputs(current, target):
+    with pytest.raises(InvalidTransition):
+        CaseStateMachine().transition(current, target)

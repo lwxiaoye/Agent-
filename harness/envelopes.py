@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
+
+from harness.state_machine import CaseState
 
 
 PROTECTED_ARGUMENTS = {
@@ -29,7 +33,13 @@ class DecisionKind(str, Enum):
     ESCALATE = "escalate"
 
 
-class EvidenceRef(BaseModel):
+class EnvelopeModel(BaseModel):
+    """Base configuration shared by externally supplied envelopes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class EvidenceRef(EnvelopeModel):
     """A reference to evidence supplied to the model."""
 
     id: str
@@ -38,11 +48,11 @@ class EvidenceRef(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class ContextEnvelope(BaseModel):
+class ContextEnvelope(EnvelopeModel):
     """The bounded case context supplied for one model decision."""
 
     case_id: str
-    state: str
+    state: CaseState
     customer_message: str
     allowed_decisions: tuple[DecisionKind, ...]
     allowed_tools: tuple[str, ...]
@@ -50,13 +60,15 @@ class ContextEnvelope(BaseModel):
     evidence: tuple[EvidenceRef, ...] = ()
 
 
-class DecisionEnvelope(BaseModel):
+class DecisionEnvelope(EnvelopeModel):
     """A validated decision proposed by the model."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     decision: DecisionKind
     tool_name: str | None = None
-    arguments: dict[str, Any] = Field(default_factory=dict)
-    evidence_ids: list[str] = Field(default_factory=list)
+    arguments: Mapping[str, Any] = Field(default_factory=dict)
+    evidence_ids: tuple[str, ...] = Field(default_factory=tuple)
     confidence: float = Field(ge=0, le=1)
     user_message: str = Field(min_length=1, max_length=2000)
 
@@ -79,14 +91,50 @@ class DecisionEnvelope(BaseModel):
         } and not self.evidence_ids:
             raise ValueError(f"evidence_ids are required for {self.decision.value}")
 
+        object.__setattr__(self, "arguments", _deep_freeze(self.arguments))
         return self
 
+    @field_serializer("arguments")
+    def serialize_arguments(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """Expose immutable internal arguments as ordinary JSON collections."""
 
-class TurnResult(BaseModel):
+        return _deep_thaw(arguments)
+
+    @field_serializer("evidence_ids")
+    def serialize_evidence_ids(self, evidence_ids: tuple[str, ...]) -> list[str]:
+        """Preserve the list-shaped external contract for evidence IDs."""
+
+        return list(evidence_ids)
+
+
+class TurnResult(EnvelopeModel):
     """The harness result returned after processing one customer turn."""
 
     case_id: str
-    state: str
+    state: CaseState
     message: str
     approval_id: str | None = None
     citations: list[str] = Field(default_factory=list)
+
+
+def _deep_freeze(value: Any) -> Any:
+    """Recursively replace mutable JSON containers with immutable equivalents."""
+
+    if isinstance(value, Mapping):
+        frozen = {key: _deep_freeze(item) for key, item in value.items()}
+        return MappingProxyType(frozen)
+    if isinstance(value, (list, tuple)):
+        return tuple(_deep_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_deep_freeze(item) for item in value)
+    return value
+
+
+def _deep_thaw(value: Any) -> Any:
+    """Convert immutable internal containers back to JSON-compatible values."""
+
+    if isinstance(value, Mapping):
+        return {key: _deep_thaw(item) for key, item in value.items()}
+    if isinstance(value, (tuple, frozenset)):
+        return [_deep_thaw(item) for item in value]
+    return value
