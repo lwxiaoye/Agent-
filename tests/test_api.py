@@ -1,8 +1,9 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from app_factory import create_app
+from app_factory import build_default_app, create_app
 from settings import Settings
 
 
@@ -33,6 +34,9 @@ class FakeConversations:
 
 
 class FakeKnowledgeRepository:
+    def count(self):
+        return 1
+
     def health(self):
         return {"status": "ok", "count": 24}
 
@@ -97,3 +101,55 @@ def test_create_app_without_arguments_builds_default_app(monkeypatch):
 def test_create_app_rejects_partial_dependency_injection(tmp_path):
     with pytest.raises(TypeError, match="all dependencies"):
         create_app(_settings(tmp_path))
+
+
+def _stub_default_dependencies(monkeypatch):
+    monkeypatch.setattr("app_factory.BgeEmbeddingService", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("app_factory.SQLiteConversationRepository", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("app_factory.DeepSeekClient", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("app_factory.CustomerService", lambda *_args, **_kwargs: object())
+
+
+def test_build_default_app_uses_persistent_chroma_data_path(monkeypatch, tmp_path):
+    captured = {}
+    _stub_default_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        "app_factory.ChromaKnowledgeRepository.from_persistent",
+        lambda **kwargs: captured.update(kwargs) or FakeKnowledgeRepository(),
+    )
+    monkeypatch.setattr(
+        "app_factory.ChromaKnowledgeRepository.from_http",
+        lambda **_kwargs: pytest.fail("HTTP Chroma must not be used in persistent mode"),
+    )
+
+    app = build_default_app(_settings(tmp_path))
+
+    assert app.name == "app_factory"
+    assert captured["path"] == tmp_path / "data" / "chroma"
+
+
+def test_build_default_app_preserves_http_chroma_mode(monkeypatch, tmp_path):
+    captured = {}
+    _stub_default_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        "app_factory.ChromaKnowledgeRepository.from_http",
+        lambda **kwargs: captured.update(kwargs) or FakeKnowledgeRepository(),
+    )
+    monkeypatch.setattr(
+        "app_factory.ChromaKnowledgeRepository.from_persistent",
+        lambda **_kwargs: pytest.fail("Persistent Chroma must not be used in HTTP mode"),
+    )
+    settings = replace(
+        _settings(tmp_path),
+        chroma_mode="http",
+        chroma_host="chroma.internal",
+        chroma_port=8123,
+        chroma_ssl=True,
+    )
+
+    app = build_default_app(settings)
+
+    assert app.name == "app_factory"
+    assert captured["host"] == "chroma.internal"
+    assert captured["port"] == 8123
+    assert captured["ssl"] is True
