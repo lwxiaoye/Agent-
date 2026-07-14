@@ -69,6 +69,33 @@ LENOVO_WEB_EN_TERMS = (
     "camera",
     "screen",
 )
+TECHNICAL_ZH_TERMS = (
+    "怎么",
+    "无法",
+    "不能",
+    "故障",
+    "蓝屏",
+    "充不进",
+    "不开机",
+    "开不了机",
+    "网络",
+    "过热",
+    "发热",
+)
+TECHNICAL_EN_TERMS = (
+    "not working",
+    "won't turn on",
+    "will not turn on",
+    "cannot turn on",
+    "can't turn on",
+    "overheating",
+    "overheats",
+    "error",
+    "failed",
+    "failure",
+    "issue",
+    "problem",
+)
 
 
 @dataclass(frozen=True)
@@ -133,12 +160,25 @@ def _contains_any_term(
     )
 
 
+def is_technical_support_query(query: str) -> bool:
+    normalized = query.lower()
+    return _contains_any_term(
+        normalized,
+        TECHNICAL_ZH_TERMS,
+        TECHNICAL_EN_TERMS,
+    )
+
+
 def _is_web_search_eligible(query: str, brand: str | None) -> bool:
     normalized = query.lower()
     if brand == "apple":
-        return _contains_any_term(normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS)
+        return is_technical_support_query(query) or _contains_any_term(
+            normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS
+        )
     if brand == "lenovo":
-        return _contains_any_term(normalized, LENOVO_WEB_ZH_TERMS, LENOVO_WEB_EN_TERMS)
+        return is_technical_support_query(query) or _contains_any_term(
+            normalized, LENOVO_WEB_ZH_TERMS, LENOVO_WEB_EN_TERMS
+        )
     return False
 
 

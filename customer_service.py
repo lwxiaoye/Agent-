@@ -9,7 +9,7 @@ from typing import Any, TypedDict
 import requests
 from langgraph.graph import END, StateGraph
 
-from knowledge.service import detect_brand
+from knowledge.service import detect_brand, is_technical_support_query
 
 
 OUT_OF_SCOPE_REPLY = (
@@ -94,7 +94,9 @@ def classify_query(query: str) -> tuple[str, str]:
         return "complaint", "投诉处理专家"
     if any(token in text for token in ("价格", "账单", "退款", "发票")):
         return "billing", "账单专家"
-    if any(token in text for token in ("怎么", "无法", "不能", "故障", "蓝屏", "驱动", "充电", "充不进", "网络", "开机", "not working")):
+    if is_technical_support_query(query) or any(
+        token in text for token in ("驱动", "充电", "开机")
+    ):
         return "technical_support", "技术支持专家"
     if any(token in text for token in ("保修", "维修", "售后", "送修")):
         return "product_info", "产品与售后专家"

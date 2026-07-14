@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from customer_service import CustomerService
 from knowledge.models import KnowledgeChunk, RetrievalResult
-from knowledge.service import Citation, SearchOutcome
+from knowledge.service import Citation, KnowledgeService, SearchOutcome
 
 
 def _outcome(brand="apple"):
@@ -59,6 +59,21 @@ class FakeConversations:
         self.messages.append((session_id, role, content))
 
 
+class EmptyRepository:
+    def search(self, query, *, top_k, brand=None):
+        return []
+
+
+class TrackingWebSearch:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def search(self, query, brand):
+        self.calls.append((query, brand))
+        return self.results
+
+
 def test_iphone_question_is_grounded_and_persisted():
     knowledge = FakeKnowledge(_outcome("apple"))
     llm = FakeLlm("请检查电源连接。[1]")
@@ -96,6 +111,27 @@ def test_lenovo_webcam_question_reaches_retrieval():
 
     assert result["query_type"] == "technical_support"
     assert knowledge.queries == ["Lenovo webcam not working"]
+
+
+def test_lenovo_fault_reaches_web_fallback_end_to_end():
+    web = TrackingWebSearch(_outcome("lenovo").results)
+    knowledge = KnowledgeService(
+        EmptyRepository(),
+        top_k=5,
+        min_score=0.45,
+        web_search=web,
+    )
+    service = CustomerService(
+        knowledge,
+        FakeConversations(),
+        FakeLlm("请按官方步骤检查电源。[1]"),
+    )
+
+    result = service.handle("Lenovo won't turn on")
+
+    assert result["query_type"] == "technical_support"
+    assert web.calls == [("Lenovo won't turn on", "lenovo")]
+    assert result["citations"]
 
 
 def test_model_error_uses_grounded_fallback():
