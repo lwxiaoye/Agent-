@@ -122,11 +122,13 @@ def test_new_session_id_is_accepted_by_chat(tmp_path):
     assert response.get_json()["session_id"] == session_id
 
 
-def test_missing_route_remains_not_found(tmp_path):
-    response = _client(tmp_path).get("/favicon.ico")
+def test_missing_route_remains_not_found(tmp_path, caplog):
+    with caplog.at_level("ERROR", logger="app_factory"):
+        response = _client(tmp_path).get("/favicon.ico")
 
     assert response.status_code == 404
     assert response.get_json()["error"]
+    assert "Unhandled request error" not in caplog.text
 
 
 def _stub_default_dependencies(monkeypatch):

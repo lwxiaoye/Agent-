@@ -1339,6 +1339,7 @@
 
     <script>
         let currentSessionId = null;
+        let newSessionRequestGeneration = 0;
         let isTyping = false;
         /** 删除确认弹窗：{ sessionId, previewTitle } */
         let pendingDeleteSessionPayload = null;
@@ -1672,6 +1673,7 @@
 
         // 创建新会话（无气泡引导，居中欢迎层由 DOM 提示）
         async function createNewSession() {
+            const requestGeneration = ++newSessionRequestGeneration;
             currentSessionId = null;
             clearChatContainer();
             updateComposerSendReady();
@@ -1682,6 +1684,7 @@
                 try {
                     data = await response.json();
                 } catch (_ignore) { }
+                if (requestGeneration !== newSessionRequestGeneration) return;
                 if (!response.ok) {
                     throw new Error(
                         typeof data.error === 'string'
@@ -1695,6 +1698,7 @@
                 currentSessionId = data.session_id;
                 await refreshSessionList();
             } catch (error) {
+                if (requestGeneration !== newSessionRequestGeneration) return;
                 currentSessionId = null;
                 addSystemMessage('创建新会话失败: ' + error.message);
             } finally {
@@ -1856,6 +1860,7 @@
 
         // 加载会话
         async function loadSession(sessionId) {
+            newSessionRequestGeneration++;
             currentSessionId = sessionId;
             updateComposerSendReady();
 
