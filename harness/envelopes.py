@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
@@ -37,6 +37,19 @@ class EnvelopeModel(BaseModel):
     """Base configuration shared by externally supplied envelopes."""
 
     model_config = ConfigDict(extra="forbid")
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Copy through validation so updates cannot bypass envelope contracts."""
+
+        data = self.model_dump(mode="python", round_trip=True)
+        if update:
+            data.update(update)
+        return type(self).model_validate(data)
 
 
 class EvidenceRef(EnvelopeModel):
@@ -74,10 +87,10 @@ class DecisionEnvelope(EnvelopeModel):
 
     @model_validator(mode="after")
     def validate_decision_contract(self) -> DecisionEnvelope:
-        protected = PROTECTED_ARGUMENTS.intersection(self.arguments)
-        if protected:
-            names = ", ".join(sorted(protected))
-            raise ValueError(f"protected argument supplied by model: {names}")
+        protected_paths = list(_protected_argument_paths(self.arguments))
+        if protected_paths:
+            paths = ", ".join(protected_paths)
+            raise ValueError(f"protected argument supplied by model at: {paths}")
 
         if self.decision is DecisionKind.PROPOSE_TOOL:
             if not self.tool_name:
@@ -128,6 +141,23 @@ def _deep_freeze(value: Any) -> Any:
     if isinstance(value, (set, frozenset)):
         return frozenset(_deep_freeze(item) for item in value)
     return value
+
+
+def _protected_argument_paths(value: Any, path: str = "") -> list[str]:
+    """Return paths to protected keys found anywhere in JSON-like arguments."""
+
+    protected_paths: list[str] = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            item_path = f"{path}.{key}" if path else str(key)
+            if key in PROTECTED_ARGUMENTS:
+                protected_paths.append(item_path)
+            protected_paths.extend(_protected_argument_paths(item, item_path))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            item_path = f"{path}[{index}]" if path else f"[{index}]"
+            protected_paths.extend(_protected_argument_paths(item, item_path))
+    return protected_paths
 
 
 def _deep_thaw(value: Any) -> Any:

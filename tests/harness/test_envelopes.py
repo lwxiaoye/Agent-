@@ -331,3 +331,115 @@ def test_state_fields_reject_unknown_states(model):
 
     with pytest.raises(ValidationError):
         model.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "path"),
+    [
+        ({"payload": {"tenant_id": "forged"}}, "payload.tenant_id"),
+        ({"payload": [{"tenant_id": "forged"}]}, r"payload\[0\].tenant_id"),
+        ({"payload": ({"tenant_id": "forged"},)}, r"payload\[0\].tenant_id"),
+    ],
+)
+def test_nested_protected_arguments_are_rejected_with_a_path(arguments, path):
+    with pytest.raises(ValidationError, match=path):
+        DecisionEnvelope.model_validate(
+            {
+                "decision": "propose_tool",
+                "tool_name": "create_repair_ticket",
+                "arguments": arguments,
+                "evidence_ids": ["warranty-1"],
+                "confidence": 0.9,
+                "user_message": "准备创建维修工单。",
+            }
+        )
+
+
+def _repair_decision() -> DecisionEnvelope:
+    return DecisionEnvelope.model_validate(
+        {
+            "decision": "propose_tool",
+            "tool_name": "create_repair_ticket",
+            "arguments": {"details": {"symptoms": ["no_power"]}},
+            "evidence_ids": ["warranty-1"],
+            "confidence": 0.9,
+            "user_message": "准备创建维修工单。",
+        }
+    )
+
+
+def test_decision_copy_revalidates_protected_argument_updates():
+    with pytest.raises(ValidationError, match="protected argument"):
+        _repair_decision().model_copy(
+            update={"arguments": {"payload": {"tenant_id": "forged"}}}
+        )
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"decision": "ask_clarification"},
+        {"evidence_ids": []},
+        {"unexpected": True},
+    ],
+)
+def test_decision_copy_revalidates_cross_field_and_extra_updates(update):
+    with pytest.raises(ValidationError):
+        _repair_decision().model_copy(update=update)
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_decision_copy_is_supported_and_remains_deeply_immutable(deep):
+    copied = _repair_decision().model_copy(deep=deep)
+
+    with pytest.raises(TypeError):
+        copied.arguments["details"]["tenant_id"] = "forged"
+    with pytest.raises(AttributeError):
+        copied.arguments["details"]["symptoms"].append("forged")
+    with pytest.raises(AttributeError):
+        copied.evidence_ids.append("forged")
+    assert copied.model_dump() == _repair_decision().model_dump()
+
+
+def test_decision_copy_with_valid_update_freezes_new_containers():
+    copied = _repair_decision().model_copy(
+        update={"arguments": {"details": {"symptoms": ["screen_flicker"]}}}
+    )
+
+    with pytest.raises(AttributeError):
+        copied.arguments["details"]["symptoms"].append("forged")
+    assert copied.model_dump()["arguments"] == {
+        "details": {"symptoms": ["screen_flicker"]}
+    }
+
+
+@pytest.mark.parametrize(
+    ("envelope", "update"),
+    [
+        (
+            ContextEnvelope.model_validate(
+                {
+                    "case_id": "case-1",
+                    "state": "new",
+                    "customer_message": "设备无法开机。",
+                    "allowed_decisions": ["ask_clarification"],
+                    "allowed_tools": [],
+                }
+            ),
+            {"state": "invented_state"},
+        ),
+        (
+            TurnResult.model_validate(
+                {
+                    "case_id": "case-1",
+                    "state": "new",
+                    "message": "正在处理。",
+                }
+            ),
+            {"unexpected": True},
+        ),
+    ],
+)
+def test_external_envelope_copy_cannot_bypass_validation(envelope, update):
+    with pytest.raises(ValidationError):
+        envelope.model_copy(update=update)
