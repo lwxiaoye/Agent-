@@ -107,3 +107,16 @@ def test_non_string_fields_are_rejected_and_direct_limit_is_clamped():
     assert len(results) == 3
     assert all(result.chunk.title.startswith("Valid") for result in results)
     assert session.calls[0][1]["json"]["max_results"] == 3
+
+
+def test_malformed_or_oversized_url_does_not_hide_later_valid_result():
+    session = FakeSession(FakeResponse({"results": [
+        {"title": "Malformed", "url": "https://[apple.com", "content": "bad", "score": 0.9},
+        {"title": "Too long", "url": "https://apple.com/" + "x" * 3000, "content": "bad", "score": 0.9},
+        {"title": "Valid", "url": "https://apple.com/iphone/", "content": "official", "score": 0.8},
+    ]}))
+    search = TavilyWebSearch(api_key="secret", timeout=5, max_results=3, session=session)
+
+    results = search.search("iPhone", "apple")
+
+    assert [result.chunk.title for result in results] == ["Valid"]

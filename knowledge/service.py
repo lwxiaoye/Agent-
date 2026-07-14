@@ -12,6 +12,16 @@ from .models import RetrievalResult
 APPLE_SUPPORT = "https://support.apple.com/zh-cn/contact"
 LENOVO_SUPPORT = "https://support.lenovo.com.cn/"
 LOGGER = logging.getLogger(__name__)
+APPLE_WEB_INTENT = (
+    "iphone", "ios", "手机", "型号", "支持", "维修", "保修", "售后", "电池",
+    "充电", "系统", "账户", "support", "repair", "warranty", "phone", "model",
+    "battery", "charging",
+)
+LENOVO_WEB_INTENT = (
+    "拯救者", "电脑", "笔记本", "型号", "支持", "维修", "保修", "售后", "驱动",
+    "电池", "legion", "support", "repair", "warranty", "computer", "laptop",
+    "model", "driver", "battery",
+)
 
 
 @dataclass(frozen=True)
@@ -32,15 +42,32 @@ class SearchOutcome:
 
 def detect_brand(query: str) -> str | None:
     normalized = query.lower()
-    if any(token in normalized for token in ("苹果手机", "苹果 手机")) or re.search(
+    if (
+        any(token in normalized for token in ("苹果手机", "苹果 手机"))
+        or ("苹果" in normalized and any(token in normalized for token in APPLE_WEB_INTENT))
+        or re.search(
         r"(?<![a-z])(?:iphone|ios|apple)(?![a-z])", normalized
+        )
     ):
         return "apple"
-    if any(token in normalized for token in ("拯救者", "联想电脑", "联想 笔记本")) or re.search(
+    if (
+        any(token in normalized for token in ("拯救者", "联想电脑", "联想 笔记本"))
+        or ("联想" in normalized and any(token in normalized for token in LENOVO_WEB_INTENT))
+        or re.search(
         r"(?<![a-z])(?:legion|lenovo)(?![a-z])", normalized
+        )
     ):
         return "lenovo"
     return None
+
+
+def _is_web_search_eligible(query: str, brand: str | None) -> bool:
+    normalized = query.lower()
+    if brand == "apple":
+        return any(token in normalized for token in APPLE_WEB_INTENT)
+    if brand == "lenovo":
+        return any(token in normalized for token in LENOVO_WEB_INTENT)
+    return False
 
 
 class KnowledgeService:
@@ -63,7 +90,11 @@ class KnowledgeService:
         brand = detect_brand(query)
         raw = self.repository.search(query, top_k=self.top_k, brand=brand)
         accepted = [result for result in raw if result.score >= self.min_score]
-        if not accepted and self.web_search is not None:
+        if (
+            not accepted
+            and self.web_search is not None
+            and _is_web_search_eligible(query, brand)
+        ):
             try:
                 accepted = list(self.web_search.search(query, brand))
             except Exception as exc:
@@ -86,15 +117,21 @@ class KnowledgeService:
         parts: list[str] = []
         used = 0
         for citation, result in zip(outcome.citations, outcome.results):
-            part = (
-                f"[{citation.number}] {result.chunk.title}\n"
-                f"{result.chunk.content}\n"
-                f"来源：{citation.title} - {citation.url}"
-            )
-            if parts and used + len(part) > self.max_context_chars:
+            separator_size = 2 if parts else 0
+            remaining = self.max_context_chars - used - separator_size
+            if remaining <= 0:
                 break
+            prefix = f"[{citation.number}] {result.chunk.title}\n"
+            suffix = f"\n来源：{citation.title} - {citation.url}"
+            content_budget = remaining - len(prefix) - len(suffix)
+            if content_budget < 0:
+                if parts:
+                    break
+                part = (prefix + suffix)[:remaining]
+            else:
+                part = prefix + result.chunk.content[:content_budget] + suffix
             parts.append(part)
-            used += len(part)
+            used += separator_size + len(part)
         return "\n\n".join(parts)
 
     def build_fallback_answer(self, query: str, outcome: SearchOutcome) -> str:

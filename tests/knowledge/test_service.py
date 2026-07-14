@@ -130,3 +130,38 @@ def test_english_brand_detection_does_not_match_inside_other_words():
     assert detect_brand("pineapple recipes") is None
     assert detect_brand("Apple support") == "apple"
     assert detect_brand("iPhone17 models") == "apple"
+    assert detect_brand("苹果的手机型号有哪些") == "apple"
+    assert detect_brand("苹果水果怎么吃") is None
+
+
+def test_brand_only_non_product_query_does_not_spend_web_search():
+    web = FakeWebSearch([_result(url="https://apple.com/iphone/")])
+    service = KnowledgeService(
+        FakeRepository([]), top_k=5, min_score=0.45, web_search=web
+    )
+
+    outcome = service.search("Apple pie recipe")
+
+    assert outcome.results == ()
+    assert web.calls == []
+
+
+def test_context_has_hard_limit_even_for_first_result():
+    result = _result()
+    oversized = RetrievalResult(
+        chunk=result.chunk.__class__(
+            **{**result.chunk.__dict__, "content": "x" * 5000}
+        ),
+        score=result.score,
+    )
+    service = KnowledgeService(
+        FakeRepository([oversized]),
+        top_k=5,
+        min_score=0.45,
+        max_context_chars=200,
+    )
+
+    context = service.build_context(service.search("iPhone battery"))
+
+    assert len(context) <= 200
+    assert "https://support.apple.com/x" in context

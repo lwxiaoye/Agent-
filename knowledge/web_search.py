@@ -22,12 +22,17 @@ BRAND_DOMAINS = {
 
 
 def _is_allowed_https_url(url: str, domains: tuple[str, ...]) -> bool:
-    if "\\" in url or any(character.isspace() for character in url):
+    if len(url) > 2048 or "\\" in url or any(character.isspace() for character in url):
         return False
-    parsed = urlparse(url)
-    if parsed.username is not None or parsed.password is not None:
+    try:
+        parsed = urlparse(url)
+        username = parsed.username
+        password = parsed.password
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
         return False
-    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if username is not None or password is not None:
+        return False
     return parsed.scheme == "https" and any(
         hostname == domain or hostname.endswith(f".{domain}") for domain in domains
     )
