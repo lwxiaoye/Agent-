@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
 from threading import RLock
+from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Protocol, TypeAlias
 from uuid import uuid4
 
@@ -53,8 +54,17 @@ class FrozenJsonMapping(Mapping[str, Any]):
 
     __slots__ = ("_values",)
 
-    def __init__(self, values: dict[str, Any]) -> None:
-        self._values = values.copy()
+    def __init__(self, values: Mapping[str, Any]) -> None:
+        frozen = freeze_json(values)
+        if not isinstance(frozen, FrozenJsonMapping):
+            raise InvalidPayload("FrozenJsonMapping requires a JSON object")
+        self._values = MappingProxyType(dict(frozen._values))
+
+    @classmethod
+    def _from_frozen(cls, values: dict[str, Any]) -> "FrozenJsonMapping":
+        instance = object.__new__(cls)
+        instance._values = MappingProxyType(values.copy())
+        return instance
 
     def __getitem__(self, key: str) -> Any:
         return self._values[key]
@@ -103,7 +113,7 @@ def freeze_json(value: Any, *, _active: set[int] | None = None) -> JsonValue:
                 if not isinstance(key, str):
                     raise InvalidPayload("JSON object keys must be strings")
                 frozen[key] = freeze_json(item, _active=active)
-            return FrozenJsonMapping(frozen)
+            return FrozenJsonMapping._from_frozen(frozen)
         return tuple(freeze_json(item, _active=active) for item in value)
     finally:
         active.remove(identity)

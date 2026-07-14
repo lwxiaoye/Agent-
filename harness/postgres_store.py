@@ -207,10 +207,10 @@ class PostgresCaseStore:
                RETURNING tool_run_id, case_id, tenant_id, tool_name, status, arguments,
                          result, idempotency_key, created_at, updated_at""",
             lambda _tenant: (status, result_json, case_id, tool_run_id),
-            allow_missing=True,
+            on_missing=lambda cursor, actual_tenant: self._diagnose_tool_run_update(
+                cursor, case_id, actual_tenant, tool_run_id
+            ),
         )
-        if row is None:
-            raise RecordConflict(f"tool run is missing or no longer pending: {tool_run_id}")
         return self._tool_run(row)
 
     def create_approval(self, case_id: str, *, expected_version: int,
@@ -269,10 +269,10 @@ class PostgresCaseStore:
                RETURNING approval_id, case_id, tenant_id, status, details, decision,
                          created_at, updated_at""",
             lambda _tenant: (status, decision_json, case_id, approval_id),
-            allow_missing=True,
+            on_missing=lambda cursor, actual_tenant: self._diagnose_approval_update(
+                cursor, case_id, actual_tenant, approval_id
+            ),
         )
-        if row is None:
-            raise RecordConflict(f"approval is missing or no longer pending: {approval_id}")
         return self._approval(row)
 
     def append_audit_entry(self, case_id: str, *, expected_version: int, action: str,
@@ -310,8 +310,8 @@ class PostgresCaseStore:
         sql: str,
         params_for_tenant: Callable[[str], tuple[Any, ...]],
         *,
-        allow_missing: bool = False,
-    ) -> tuple[Any, ...] | None:
+        on_missing: Callable[[Any, str], None] | None = None,
+    ) -> tuple[Any, ...]:
         lock_sql = """
             SELECT tenant_id, version FROM cases
             WHERE case_id = %s AND version = %s
@@ -345,9 +345,43 @@ class PostgresCaseStore:
                     )
                 cursor.execute(sql, params_for_tenant(case_row[0]))
                 row = cursor.fetchone()
-                if row is None and not allow_missing:
+                if row is None:
+                    if on_missing is not None:
+                        on_missing(cursor, case_row[0])
                     raise RuntimeError("write returned no record")
         return row
+
+    @staticmethod
+    def _diagnose_tool_run_update(
+        cursor: Any, case_id: str, tenant_id: str, tool_run_id: str
+    ) -> None:
+        cursor.execute(
+            """SELECT status FROM tool_runs
+               WHERE case_id = %s AND tenant_id = %s AND tool_run_id = %s""",
+            (case_id, tenant_id, tool_run_id),
+        )
+        existing = cursor.fetchone()
+        if existing is None:
+            raise RecordNotFound(f"tool run not found: {tool_run_id}")
+        raise RecordConflict(
+            f"tool run is no longer pending: {tool_run_id} ({existing[0]})"
+        )
+
+    @staticmethod
+    def _diagnose_approval_update(
+        cursor: Any, case_id: str, tenant_id: str, approval_id: str
+    ) -> None:
+        cursor.execute(
+            """SELECT status FROM approvals
+               WHERE case_id = %s AND tenant_id = %s AND approval_id = %s""",
+            (case_id, tenant_id, approval_id),
+        )
+        existing = cursor.fetchone()
+        if existing is None:
+            raise RecordNotFound(f"approval not found: {approval_id}")
+        raise RecordConflict(
+            f"approval is no longer pending: {approval_id} ({existing[0]})"
+        )
 
     def _raise_case_lookup(self, case_id: str, tenant_id: str | None) -> None:
         if tenant_id is not None:

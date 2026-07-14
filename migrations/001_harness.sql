@@ -11,7 +11,12 @@ CREATE TABLE IF NOT EXISTS cases (
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_cases_case_tenant') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'uq_cases_case_tenant'
+          AND conrelid = 'cases'::regclass
+          AND contype = 'u'
+    ) THEN
         ALTER TABLE cases ADD CONSTRAINT uq_cases_case_tenant UNIQUE (case_id, tenant_id);
     END IF;
 END $$;
@@ -109,31 +114,31 @@ CREATE TABLE IF NOT EXISTS handoffs (
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_case_events_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_case_events_case_tenant' AND conrelid = 'case_events'::regclass AND contype = 'f') THEN
         ALTER TABLE case_events ADD CONSTRAINT fk_case_events_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_messages_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_messages_case_tenant' AND conrelid = 'messages'::regclass AND contype = 'f') THEN
         ALTER TABLE messages ADD CONSTRAINT fk_messages_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_model_runs_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_model_runs_case_tenant' AND conrelid = 'model_runs'::regclass AND contype = 'f') THEN
         ALTER TABLE model_runs ADD CONSTRAINT fk_model_runs_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_tool_runs_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_tool_runs_case_tenant' AND conrelid = 'tool_runs'::regclass AND contype = 'f') THEN
         ALTER TABLE tool_runs ADD CONSTRAINT fk_tool_runs_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_approvals_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_approvals_case_tenant' AND conrelid = 'approvals'::regclass AND contype = 'f') THEN
         ALTER TABLE approvals ADD CONSTRAINT fk_approvals_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_audit_entries_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_audit_entries_case_tenant' AND conrelid = 'audit_entries'::regclass AND contype = 'f') THEN
         ALTER TABLE audit_entries ADD CONSTRAINT fk_audit_entries_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_handoffs_case_tenant') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_handoffs_case_tenant' AND conrelid = 'handoffs'::regclass AND contype = 'f') THEN
         ALTER TABLE handoffs ADD CONSTRAINT fk_handoffs_case_tenant
             FOREIGN KEY (case_id, tenant_id) REFERENCES cases (case_id, tenant_id) ON DELETE RESTRICT;
     END IF;

@@ -10,10 +10,12 @@ import pytest
 from harness.state_machine import CaseState
 from harness.store import (
     CaseNotFound,
+    FrozenJsonMapping,
     IdempotencyConflict,
     InMemoryCaseStore,
     InvalidPayload,
     RecordConflict,
+    RecordNotFound,
     TenantMismatch,
     VersionConflict,
 )
@@ -77,6 +79,52 @@ def test_returned_json_snapshots_are_recursively_immutable_and_deepcopyable():
     with pytest.raises(TypeError):
         payload["nested"]["items"][0] = "mutated"
     assert deepcopy(payload) is payload
+
+
+def test_public_frozen_json_constructor_recursively_validates_and_freezes():
+    source = {"nested": {"items": ["original"]}}
+    snapshot = FrozenJsonMapping(source)
+    source["nested"]["items"].append("caller mutation")
+
+    assert snapshot == {"nested": {"items": ("original",)}}
+    with pytest.raises(TypeError):
+        snapshot["nested"]["items"][0] = "mutated"
+    with pytest.raises(TypeError):
+        snapshot._values["nested"] = "mutated"
+    assert deepcopy(snapshot) is snapshot
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    (
+        {"value": float("nan")},
+        {"value": {"set"}},
+    ),
+)
+def test_public_frozen_json_constructor_rejects_invalid_values(invalid):
+    with pytest.raises(InvalidPayload):
+        FrozenJsonMapping(invalid)
+
+
+def test_public_frozen_json_constructor_rejects_cycles():
+    cycle = {}
+    cycle["self"] = cycle
+
+    with pytest.raises(InvalidPayload, match="cyclic"):
+        FrozenJsonMapping(cycle)
+
+
+def test_public_frozen_snapshot_remains_safe_when_written_to_store():
+    nested = []
+    snapshot = FrozenJsonMapping({"nested": nested})
+    store = InMemoryCaseStore()
+    case = store.create_case(tenant_id="demo", customer_ref="customer-1")
+    store.append_event(
+        case.case_id, expected_version=0, event_type="message", payload=snapshot
+    )
+    nested.append("late mutation")
+
+    assert store.list_events(case.case_id)[0].payload["nested"] == ()
 
 
 def _invalid_payloads():
@@ -442,6 +490,11 @@ class TransactionCursor:
                 self._result = self.connection.pool.lock_result
             else:
                 self._result = self.connection.pool.diagnosis_result
+        elif normalized.startswith("SELECT status FROM"):
+            self._result = (
+                None if self.connection.pool.child_status is None
+                else (self.connection.pool.child_status,)
+            )
         elif normalized.startswith(("INSERT INTO", "UPDATE tool_runs", "UPDATE approvals")):
             if self.connection.pool.dml_error is not None:
                 raise self.connection.pool.dml_error
@@ -509,6 +562,7 @@ class TransactionAwarePool:
         self.fail_dml = fail_dml
         self.dml_error = dml_error
         self.return_no_row = return_no_row
+        self.child_status = None
         self.connections = []
         self.executions = []
 
@@ -635,12 +689,103 @@ def test_postgres_child_update_uses_pending_cas_and_maps_zero_rows(operation):
     from harness.postgres_store import PostgresCaseStore
 
     pool = TransactionAwarePool(return_no_row=True)
+    pool.child_status = "terminal"
 
     with pytest.raises(RecordConflict):
         _invoke_non_event_write(PostgresCaseStore(pool), operation)
 
     dml_sql = pool.executions[1][1]
     assert "status = 'pending'" in dml_sql
+
+
+@pytest.mark.parametrize(
+    ("operation", "terminal_status"),
+    (("update_tool_run", "succeeded"), ("update_approval", "approved")),
+)
+def test_postgres_child_update_distinguishes_missing_from_terminal(
+    operation, terminal_status
+):
+    from harness.postgres_store import PostgresCaseStore
+
+    missing_pool = TransactionAwarePool(return_no_row=True)
+    with pytest.raises(RecordNotFound):
+        _invoke_non_event_write(PostgresCaseStore(missing_pool), operation)
+    assert len(missing_pool.connections) == 1
+    assert missing_pool.connections[0].rollbacks == 1
+
+    terminal_pool = TransactionAwarePool(return_no_row=True)
+    terminal_pool.child_status = terminal_status
+    with pytest.raises(RecordConflict):
+        _invoke_non_event_write(PostgresCaseStore(terminal_pool), operation)
+    assert len(terminal_pool.connections) == 1
+    assert terminal_pool.connections[0].rollbacks == 1
+    diagnostic_sql, diagnostic_params = terminal_pool.executions[2][1:]
+    assert diagnostic_sql.startswith("SELECT status FROM")
+    assert diagnostic_params[0] == "case-1"
+    assert diagnostic_params[1] == "demo"
+
+
+@pytest.mark.parametrize("record_type", ("tool", "approval"))
+def test_in_memory_child_update_distinguishes_wrong_case_and_tenant(record_type):
+    store = InMemoryCaseStore()
+    owner = store.create_case(tenant_id="tenant-a", customer_ref="customer-1")
+    other = store.create_case(tenant_id="tenant-a", customer_ref="customer-2")
+    if record_type == "tool":
+        record = store.create_tool_run(
+            owner.case_id, expected_version=0, tool_name="lookup", arguments={}
+        )
+        update = lambda case_id, tenant_id=None: store.update_tool_run(
+            case_id, record.tool_run_id, expected_version=0, status="succeeded",
+            result={}, tenant_id=tenant_id,
+        )
+    else:
+        record = store.create_approval(owner.case_id, expected_version=0, details={})
+        update = lambda case_id, tenant_id=None: store.update_approval(
+            case_id, record.approval_id, expected_version=0, status="approved",
+            decision={}, tenant_id=tenant_id,
+        )
+
+    with pytest.raises(RecordNotFound):
+        update(other.case_id)
+    with pytest.raises(TenantMismatch):
+        update(owner.case_id, "tenant-b")
+
+
+@pytest.mark.parametrize("record_type", ("tool", "approval"))
+def test_postgres_child_update_does_not_leak_wrong_case_or_tenant(record_type):
+    from harness.postgres_store import PostgresCaseStore
+
+    missing_pool = TransactionAwarePool(return_no_row=True)
+    store = PostgresCaseStore(missing_pool)
+    if record_type == "tool":
+        update = lambda target, tenant=None: store.update_tool_run(
+            target, "tool-from-other-case", expected_version=0,
+            status="succeeded", result={}, tenant_id=tenant,
+        )
+    else:
+        update = lambda target, tenant=None: store.update_approval(
+            target, "approval-from-other-case", expected_version=0,
+            status="approved", decision={}, tenant_id=tenant,
+        )
+    with pytest.raises(RecordNotFound):
+        update("case-1")
+
+    tenant_pool = TransactionAwarePool(
+        lock_result=None, diagnosis_result=("demo", 0)
+    )
+    tenant_store = PostgresCaseStore(tenant_pool)
+    if record_type == "tool":
+        wrong_tenant_update = lambda: tenant_store.update_tool_run(
+            "case-1", "tool-1", expected_version=0, status="succeeded",
+            result={}, tenant_id="other-tenant",
+        )
+    else:
+        wrong_tenant_update = lambda: tenant_store.update_approval(
+            "case-1", "approval-1", expected_version=0, status="approved",
+            decision={}, tenant_id="other-tenant",
+        )
+    with pytest.raises(TenantMismatch):
+        wrong_tenant_update()
 
 
 def test_postgres_append_event_is_parameterized_and_atomic():
@@ -733,3 +878,25 @@ def test_migration_defines_auditable_schema_without_cascade_deletes():
             table_sql,
             re.IGNORECASE,
         ), table
+
+
+def test_migration_catalog_checks_are_scoped_to_relation_and_constraint_type():
+    sql = (Path(__file__).parents[2] / "migrations" / "001_harness.sql").read_text()
+    constraints = {
+        "uq_cases_case_tenant": ("cases", "u"),
+        "fk_case_events_case_tenant": ("case_events", "f"),
+        "fk_messages_case_tenant": ("messages", "f"),
+        "fk_model_runs_case_tenant": ("model_runs", "f"),
+        "fk_tool_runs_case_tenant": ("tool_runs", "f"),
+        "fk_approvals_case_tenant": ("approvals", "f"),
+        "fk_audit_entries_case_tenant": ("audit_entries", "f"),
+        "fk_handoffs_case_tenant": ("handoffs", "f"),
+    }
+    for constraint, (table, constraint_type) in constraints.items():
+        assert re.search(
+            rf"conname\s*=\s*'{constraint}'.*?"
+            rf"conrelid\s*=\s*'{table}'::regclass.*?"
+            rf"contype\s*=\s*'{constraint_type}'",
+            sql,
+            re.IGNORECASE | re.DOTALL,
+        ), constraint
