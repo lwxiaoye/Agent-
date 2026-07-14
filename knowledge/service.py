@@ -70,7 +70,6 @@ LENOVO_WEB_EN_TERMS = (
     "screen",
 )
 TECHNICAL_ZH_TERMS = (
-    "怎么",
     "无法",
     "不能",
     "故障",
@@ -120,8 +119,11 @@ def detect_brand(query: str) -> str | None:
         any(token in normalized for token in ("苹果手机", "苹果 手机"))
         or (
             "苹果" in normalized
-            and _contains_any_term(
-                normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS
+            and (
+                is_technical_support_query(query)
+                or _contains_any_term(
+                    normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS
+                )
             )
         )
         or re.search(
@@ -133,8 +135,11 @@ def detect_brand(query: str) -> str | None:
         any(token in normalized for token in ("拯救者", "联想电脑", "联想 笔记本"))
         or (
             "联想" in normalized
-            and _contains_any_term(
-                normalized, LENOVO_WEB_ZH_TERMS, LENOVO_WEB_EN_TERMS
+            and (
+                is_technical_support_query(query)
+                or _contains_any_term(
+                    normalized, LENOVO_WEB_ZH_TERMS, LENOVO_WEB_EN_TERMS
+                )
             )
         )
         or re.search(

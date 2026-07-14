@@ -134,6 +134,28 @@ def test_lenovo_fault_reaches_web_fallback_end_to_end():
     assert result["citations"]
 
 
+def test_chinese_branded_fault_reaches_web_fallback_end_to_end():
+    for query, brand in (("联想无法开机", "lenovo"), ("苹果无法开机", "apple")):
+        web = TrackingWebSearch(_outcome(brand).results)
+        knowledge = KnowledgeService(
+            EmptyRepository(),
+            top_k=5,
+            min_score=0.45,
+            web_search=web,
+        )
+        service = CustomerService(
+            knowledge,
+            FakeConversations(),
+            FakeLlm("请按官方步骤排查。[1]"),
+        )
+
+        result = service.handle(query)
+
+        assert result["query_type"] == "technical_support"
+        assert web.calls == [(query, brand)]
+        assert result["citations"]
+
+
 def test_model_error_uses_grounded_fallback():
     service = CustomerService(
         FakeKnowledge(_outcome("apple")), FakeConversations(), FakeLlm(error=TimeoutError("timeout"))
