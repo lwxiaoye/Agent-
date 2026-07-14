@@ -8,7 +8,7 @@ from settings import Settings, SettingsError
 
 def test_settings_defaults_are_safe(monkeypatch, tmp_path):
     for key in list(os.environ):
-        if key.startswith(("OPENAI_", "DEEPSEEK_", "CHROMA_", "FLASK_", "APP_")):
+        if key.startswith(("OPENAI_", "DEEPSEEK_", "CHROMA_", "FLASK_", "APP_", "WEB_SEARCH_", "TAVILY_")):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
 
@@ -22,6 +22,10 @@ def test_settings_defaults_are_safe(monkeypatch, tmp_path):
     assert settings.database_path == tmp_path / "conversations.sqlite3"
     assert settings.max_message_chars == 4000
     assert settings.flask_debug is False
+    assert settings.web_search_enabled is False
+    assert settings.web_search_provider == "tavily"
+    assert settings.web_search_timeout == 10
+    assert settings.web_search_max_results == 3
 
 
 def test_settings_support_legacy_openai_names(monkeypatch, tmp_path):
@@ -40,10 +44,12 @@ def test_settings_support_legacy_openai_names(monkeypatch, tmp_path):
 def test_settings_repr_redacts_api_key(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "super-secret-value")
+    monkeypatch.setenv("TAVILY_API_KEY", "tavily-secret-value")
 
     rendered = repr(Settings.from_env(load_file=False))
 
     assert "super-secret-value" not in rendered
+    assert "tavily-secret-value" not in rendered
     assert "***" in rendered
 
 
@@ -73,4 +79,23 @@ def test_settings_reject_invalid_chroma_mode(monkeypatch, tmp_path):
     monkeypatch.setenv("CHROMA_MODE", "automatic")
 
     with pytest.raises(SettingsError, match="CHROMA_MODE"):
+        Settings.from_env(load_file=False).validate()
+
+
+def test_enabled_web_search_requires_tavily_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("WEB_SEARCH_ENABLED", "true")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+
+    with pytest.raises(SettingsError, match="TAVILY_API_KEY"):
+        Settings.from_env(load_file=False).validate()
+
+
+def test_web_search_rejects_unknown_provider(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("WEB_SEARCH_ENABLED", "true")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "unknown")
+    monkeypatch.setenv("TAVILY_API_KEY", "secret")
+
+    with pytest.raises(SettingsError, match="WEB_SEARCH_PROVIDER"):
         Settings.from_env(load_file=False).validate()

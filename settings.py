@@ -60,6 +60,11 @@ class Settings:
     embedding_batch_size: int
     retrieval_top_k: int
     retrieval_min_score: float
+    web_search_enabled: bool
+    web_search_provider: str
+    tavily_api_key: str
+    web_search_timeout: int
+    web_search_max_results: int
 
     @classmethod
     def from_env(cls, *, load_file: bool = True) -> "Settings":
@@ -117,6 +122,11 @@ class Settings:
             embedding_batch_size=_positive_int("EMBEDDING_BATCH_SIZE", 32),
             retrieval_top_k=_positive_int("RETRIEVAL_TOP_K", 5),
             retrieval_min_score=min_score,
+            web_search_enabled=_boolean("WEB_SEARCH_ENABLED", False),
+            web_search_provider=os.getenv("WEB_SEARCH_PROVIDER", "tavily").strip().lower(),
+            tavily_api_key=os.getenv("TAVILY_API_KEY", ""),
+            web_search_timeout=_positive_int("WEB_SEARCH_TIMEOUT", 10),
+            web_search_max_results=_positive_int("WEB_SEARCH_MAX_RESULTS", 3),
         )
 
     def validate(self) -> "Settings":
@@ -130,6 +140,10 @@ class Settings:
             raise SettingsError("DEEPSEEK_MODEL must not be empty")
         if self.chroma_mode not in {"persistent", "http"}:
             raise SettingsError("CHROMA_MODE must be persistent or http")
+        if self.web_search_provider != "tavily":
+            raise SettingsError("WEB_SEARCH_PROVIDER must be tavily")
+        if self.web_search_enabled and not self.tavily_api_key:
+            raise SettingsError("TAVILY_API_KEY is required when web search is enabled")
         return self
 
     def with_paths_resolved(self, root: Path) -> "Settings":
@@ -142,6 +156,10 @@ class Settings:
         return replace(self, app_data_dir=data_dir, database_path=database_path)
 
     def __repr__(self) -> str:
-        safe = {**self.__dict__, "deepseek_api_key": "***" if self.deepseek_api_key else ""}
+        safe = {
+            **self.__dict__,
+            "deepseek_api_key": "***" if self.deepseek_api_key else "",
+            "tavily_api_key": "***" if self.tavily_api_key else "",
+        }
         values = ", ".join(f"{key}={value!r}" for key, value in safe.items())
         return f"Settings({values})"

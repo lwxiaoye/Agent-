@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from .models import RetrievalResult
@@ -9,6 +10,7 @@ from .models import RetrievalResult
 
 APPLE_SUPPORT = "https://support.apple.com/zh-cn/contact"
 LENOVO_SUPPORT = "https://support.lenovo.com.cn/"
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -37,16 +39,31 @@ def detect_brand(query: str) -> str | None:
 
 
 class KnowledgeService:
-    def __init__(self, repository, *, top_k: int, min_score: float, max_context_chars: int = 6000):
+    def __init__(
+        self,
+        repository,
+        *,
+        top_k: int,
+        min_score: float,
+        max_context_chars: int = 6000,
+        web_search=None,
+    ):
         self.repository = repository
         self.top_k = top_k
         self.min_score = min_score
         self.max_context_chars = max_context_chars
+        self.web_search = web_search
 
     def search(self, query: str) -> SearchOutcome:
         brand = detect_brand(query)
         raw = self.repository.search(query, top_k=self.top_k, brand=brand)
         accepted = [result for result in raw if result.score >= self.min_score]
+        if not accepted and self.web_search is not None:
+            try:
+                accepted = list(self.web_search.search(query, brand))
+            except Exception as exc:
+                LOGGER.warning("Web search fallback unavailable: %s", type(exc).__name__)
+                accepted = []
         unique: list[RetrievalResult] = []
         seen_urls: set[str] = set()
         for result in sorted(accepted, key=lambda item: item.score, reverse=True):

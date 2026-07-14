@@ -23,6 +23,16 @@ class FakeRepository:
         return self.results
 
 
+class FakeWebSearch:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def search(self, query, brand):
+        self.calls.append((query, brand))
+        return self.results
+
+
 def test_detects_brand_and_filters_repository():
     repo = FakeRepository([_result("lenovo")])
     service = KnowledgeService(repo, top_k=5, min_score=0.45)
@@ -64,3 +74,51 @@ def test_no_result_escalates_to_matching_official_support():
 
     assert "https://support.apple.com/zh-cn/contact" in apple
     assert "https://support.lenovo.com.cn/" in lenovo
+
+
+def test_local_evidence_suppresses_web_search():
+    web = FakeWebSearch([_result(url="https://www.apple.com.cn/iphone/")])
+    service = KnowledgeService(
+        FakeRepository([_result(score=0.9)]),
+        top_k=5,
+        min_score=0.45,
+        web_search=web,
+    )
+
+    outcome = service.search("iPhone 电池")
+
+    assert outcome.results[0].chunk.topic == "battery"
+    assert web.calls == []
+
+
+def test_no_accepted_local_evidence_uses_web_results_and_citations():
+    web_result = _result(
+        score=0.8,
+        url="https://www.apple.com.cn/iphone/",
+        title="iPhone 产品目录",
+    )
+    web = FakeWebSearch([web_result])
+    service = KnowledgeService(
+        FakeRepository([_result(score=0.1)]),
+        top_k=5,
+        min_score=0.45,
+        web_search=web,
+    )
+
+    outcome = service.search("iPhone 当前型号")
+
+    assert web.calls == [("iPhone 当前型号", "apple")]
+    assert outcome.results == (web_result,)
+    assert outcome.citations[0].url == "https://www.apple.com.cn/iphone/"
+
+
+def test_empty_web_fallback_preserves_empty_outcome():
+    web = FakeWebSearch([])
+    service = KnowledgeService(
+        FakeRepository([]), top_k=5, min_score=0.45, web_search=web
+    )
+
+    outcome = service.search("iPhone 未知问题")
+
+    assert outcome.results == ()
+    assert outcome.citations == ()

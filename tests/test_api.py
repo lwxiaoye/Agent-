@@ -181,3 +181,38 @@ def test_build_default_app_preserves_http_chroma_mode(monkeypatch, tmp_path):
     assert captured["host"] == "chroma.internal"
     assert captured["port"] == 8123
     assert captured["ssl"] is True
+
+
+def test_build_default_app_wires_enabled_tavily_search(monkeypatch, tmp_path):
+    captured = {}
+    repository = FakeKnowledgeRepository()
+    web_search = object()
+    _stub_default_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        "app_factory.ChromaKnowledgeRepository.from_persistent",
+        lambda **_kwargs: repository,
+    )
+    monkeypatch.setattr(
+        "app_factory.TavilyWebSearch",
+        lambda **kwargs: captured.update(client=kwargs) or web_search,
+    )
+    monkeypatch.setattr(
+        "app_factory.KnowledgeService",
+        lambda *_args, **kwargs: captured.update(service=kwargs) or object(),
+    )
+    settings = replace(
+        _settings(tmp_path),
+        web_search_enabled=True,
+        tavily_api_key="test-secret",
+        web_search_timeout=12,
+        web_search_max_results=2,
+    )
+
+    build_default_app(settings)
+
+    assert captured["client"] == {
+        "api_key": "test-secret",
+        "timeout": 12,
+        "max_results": 2,
+    }
+    assert captured["service"]["web_search"] is web_search

@@ -15,6 +15,7 @@ from knowledge.embeddings import BgeEmbeddingService
 from knowledge.repository import ChromaKnowledgeRepository
 from knowledge.service import KnowledgeService
 from knowledge.source_loader import load_chunks
+from knowledge.web_search import TavilyWebSearch
 from settings import Settings
 
 
@@ -175,10 +176,18 @@ def build_default_app(settings: Settings | None = None, *, rebuild_knowledge: bo
                 [source_dir / "apple_iphone_zh_cn.json", source_dir / "lenovo_legion_zh_cn.json"]
             )
         )
+    web_search = None
+    if settings.web_search_enabled:
+        web_search = TavilyWebSearch(
+            api_key=settings.tavily_api_key,
+            timeout=settings.web_search_timeout,
+            max_results=settings.web_search_max_results,
+        )
     knowledge = KnowledgeService(
         repository,
         top_k=settings.retrieval_top_k,
         min_score=settings.retrieval_min_score,
+        web_search=web_search,
     )
     conversations = SQLiteConversationRepository(
         settings.database_path, max_message_chars=settings.max_message_chars
