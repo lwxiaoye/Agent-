@@ -1,0 +1,56 @@
+"""Finite state transitions for customer-service cases."""
+
+from __future__ import annotations
+
+from enum import Enum
+
+
+class CaseState(str, Enum):
+    """States in the bounded repair-case lifecycle."""
+
+    NEW = "new"
+    COLLECTING_CONTEXT = "collecting_context"
+    DIAGNOSING = "diagnosing"
+    WARRANTY_LOOKUP = "warranty_lookup"
+    REPAIR_PROPOSED = "repair_proposed"
+    AWAITING_APPROVAL = "awaiting_approval"
+    REPAIR_SUBMITTING = "repair_submitting"
+    REPAIR_CREATED = "repair_created"
+    RESOLVED = "resolved"
+    ESCALATED = "escalated"
+    FAILED = "failed"
+
+
+class InvalidTransition(ValueError):
+    """Raised when a case attempts an edge absent from the state graph."""
+
+
+class CaseStateMachine:
+    """Validate case-state changes against an explicit adjacency map."""
+
+    _TRANSITIONS: dict[CaseState, frozenset[CaseState]] = {
+        CaseState.NEW: frozenset({CaseState.COLLECTING_CONTEXT}),
+        CaseState.COLLECTING_CONTEXT: frozenset({CaseState.DIAGNOSING}),
+        CaseState.DIAGNOSING: frozenset(
+            {CaseState.WARRANTY_LOOKUP, CaseState.ESCALATED}
+        ),
+        CaseState.WARRANTY_LOOKUP: frozenset({CaseState.REPAIR_PROPOSED}),
+        CaseState.REPAIR_PROPOSED: frozenset({CaseState.AWAITING_APPROVAL}),
+        CaseState.AWAITING_APPROVAL: frozenset({CaseState.REPAIR_SUBMITTING}),
+        CaseState.REPAIR_SUBMITTING: frozenset(
+            {CaseState.REPAIR_CREATED, CaseState.FAILED}
+        ),
+        CaseState.REPAIR_CREATED: frozenset({CaseState.RESOLVED}),
+        CaseState.RESOLVED: frozenset(),
+        CaseState.ESCALATED: frozenset(),
+        CaseState.FAILED: frozenset(),
+    }
+
+    def transition(self, current: CaseState, target: CaseState) -> CaseState:
+        """Return *target* when the requested transition is allowed."""
+
+        if target not in self._TRANSITIONS[current]:
+            raise InvalidTransition(
+                f"invalid case transition: {current.value} -> {target.value}"
+            )
+        return target
