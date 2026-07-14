@@ -84,6 +84,20 @@ def test_legion_question_routes_to_technical_support():
     assert result["agent"] == "技术支持专家"
 
 
+def test_lenovo_webcam_question_reaches_retrieval():
+    knowledge = FakeKnowledge(_outcome("lenovo"))
+    service = CustomerService(
+        knowledge,
+        FakeConversations(),
+        FakeLlm("检查 Lenovo 官方摄像头支持资料。[1]"),
+    )
+
+    result = service.handle("Lenovo webcam not working")
+
+    assert result["query_type"] == "technical_support"
+    assert knowledge.queries == ["Lenovo webcam not working"]
+
+
 def test_model_error_uses_grounded_fallback():
     service = CustomerService(
         FakeKnowledge(_outcome("apple")), FakeConversations(), FakeLlm(error=TimeoutError("timeout"))

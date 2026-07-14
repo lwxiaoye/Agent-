@@ -9,6 +9,8 @@ from typing import Any, TypedDict
 import requests
 from langgraph.graph import END, StateGraph
 
+from knowledge.service import detect_brand
+
 
 OUT_OF_SCOPE_REPLY = (
     "抱歉，这里是智能客服 Demo，仅处理 iPhone、联想拯救者的使用、故障排查和售后问题。"
@@ -81,17 +83,18 @@ class DeepSeekClient:
 
 def classify_query(query: str) -> tuple[str, str]:
     text = query.lower()
-    supported = (
-        "iphone", "苹果手机", "ios", "apple", "拯救者", "legion", "联想电脑",
+    generic_supported = (
         "手机", "电脑", "笔记本", "电池", "充电", "驱动", "保修", "维修", "售后",
     )
-    if not any(token in text for token in supported):
+    if detect_brand(query) is None and not any(
+        token in text for token in generic_supported
+    ):
         return "out_of_scope", "智能客服"
     if any(token in text for token in ("投诉", "不满", "差评")):
         return "complaint", "投诉处理专家"
     if any(token in text for token in ("价格", "账单", "退款", "发票")):
         return "billing", "账单专家"
-    if any(token in text for token in ("怎么", "无法", "不能", "故障", "蓝屏", "驱动", "充电", "充不进", "网络", "开机")):
+    if any(token in text for token in ("怎么", "无法", "不能", "故障", "蓝屏", "驱动", "充电", "充不进", "网络", "开机", "not working")):
         return "technical_support", "技术支持专家"
     if any(token in text for token in ("保修", "维修", "售后", "送修")):
         return "product_info", "产品与售后专家"
