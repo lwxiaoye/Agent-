@@ -140,8 +140,12 @@ def detect_brand(query: str) -> str | None:
                 )
             )
         )
-        or re.search(
-        r"(?<![a-z])(?:iphone|ios|apple)(?![a-z])", normalized
+        or re.search(r"(?<![a-z])(?:iphone|ios)(?![a-z])", normalized)
+        or (
+            re.search(r"(?<![a-z])apple(?![a-z])", normalized)
+            and _contains_any_term(
+                normalized, APPLE_WEB_ZH_TERMS, APPLE_WEB_EN_TERMS
+            )
         )
     ):
         return "apple"

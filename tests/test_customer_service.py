@@ -181,7 +181,12 @@ def test_out_of_scope_skips_retrieval_and_model():
 
 
 def test_apple_fruit_fault_words_stay_out_of_scope():
-    for query in ("苹果水果不能吃了", "苹果果汁有问题"):
+    for query in (
+        "苹果水果不能吃了",
+        "苹果果汁有问题",
+        "Apple juice problem",
+        "Apple stock issue",
+    ):
         knowledge = FakeKnowledge(_outcome("apple"))
         llm = FakeLlm("不应调用")
         service = CustomerService(knowledge, FakeConversations(), llm)
