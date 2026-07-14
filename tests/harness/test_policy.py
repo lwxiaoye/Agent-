@@ -105,3 +105,43 @@ def test_invalid_state_type_fails_closed(
     )
 
     assert result is PolicyDecision.DENY
+
+
+@pytest.mark.parametrize("invalid_tool", [None, object()])
+def test_invalid_tool_type_fails_closed(
+    policy: PolicyEngine, invalid_tool: object
+):
+    result = policy.decide(
+        state=CaseState.REPAIR_PROPOSED,
+        tool=invalid_tool,  # type: ignore[arg-type]
+        identity_verified=True,
+    )
+
+    assert result is PolicyDecision.DENY
+
+
+def test_duck_typed_tool_with_unknown_risk_fails_closed(policy: PolicyEngine):
+    class UnknownRiskTool:
+        risk = "unknown"
+        allowed_states = frozenset(CaseState)
+
+    result = policy.decide(
+        state=CaseState.REPAIR_PROPOSED,
+        tool=UnknownRiskTool(),  # type: ignore[arg-type]
+        identity_verified=True,
+    )
+
+    assert result is PolicyDecision.DENY
+
+
+def test_forged_definition_with_unknown_risk_fails_closed(policy: PolicyEngine):
+    forged = object.__new__(ToolDefinition)
+    object.__setattr__(forged, "risk", "unknown")
+
+    result = policy.decide(
+        state=CaseState.REPAIR_PROPOSED,
+        tool=forged,
+        identity_verified=True,
+    )
+
+    assert result is PolicyDecision.DENY

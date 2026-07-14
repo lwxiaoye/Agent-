@@ -31,6 +31,7 @@ class ToolDefinition:
 
     name: str
     risk: RiskLevel
+    handler: Callable[..., Any]
     version: str = "1.0.0"
     input_model: type[Any] | None = None
     output_model: type[Any] | None = None
@@ -39,9 +40,11 @@ class ToolDefinition:
     )
     timeout_seconds: float = 30.0
     max_retries: int | None = None
-    handler: Callable[..., Any] | None = None
 
     def __post_init__(self) -> None:
+        self._validate(allow_metadata_only=False)
+
+    def _validate(self, *, allow_metadata_only: bool) -> None:
         if not isinstance(self.name, str) or not _NAME_PATTERN.fullmatch(self.name):
             raise ValueError("tool name must be a non-empty identifier")
         if not isinstance(self.risk, RiskLevel):
@@ -84,8 +87,10 @@ class ToolDefinition:
             )
         object.__setattr__(self, "max_retries", retries)
 
-        if self.handler is not None and not callable(self.handler):
-            raise ValueError("tool handler must be callable or None")
+        if not callable(self.handler) and not (
+            allow_metadata_only and self.handler is None
+        ):
+            raise ValueError("tool handler must be callable")
 
     @classmethod
     def metadata_only(
@@ -102,18 +107,23 @@ class ToolDefinition:
     ) -> ToolDefinition:
         """Build a definition without an execution handler for metadata checks."""
 
-        return cls(
-            name=name,
-            risk=risk,
-            version=version,
-            input_model=input_model,
-            output_model=output_model,
-            allowed_states=(
+        definition = object.__new__(cls)
+        values = {
+            "name": name,
+            "risk": risk,
+            "handler": None,
+            "version": version,
+            "input_model": input_model,
+            "output_model": output_model,
+            "allowed_states": (
                 frozenset(CaseState)
                 if allowed_states is None
                 else frozenset(allowed_states)
             ),
-            timeout_seconds=timeout_seconds,
-            max_retries=max_retries,
-            handler=None,
-        )
+            "timeout_seconds": timeout_seconds,
+            "max_retries": max_retries,
+        }
+        for field_name, value in values.items():
+            object.__setattr__(definition, field_name, value)
+        definition._validate(allow_metadata_only=True)
+        return definition

@@ -34,6 +34,52 @@ def test_allowed_states_are_copied_into_an_immutable_set():
     assert tool.max_retries == 0
 
 
+def test_normal_definition_requires_handler():
+    with pytest.raises(TypeError, match="handler"):
+        ToolDefinition(  # type: ignore[call-arg]
+            name="get_warranty_status",
+            risk=RiskLevel.READ,
+        )
+
+
+def test_normal_definition_rejects_none_handler():
+    with pytest.raises(ValueError, match="handler"):
+        ToolDefinition(
+            name="get_warranty_status",
+            risk=RiskLevel.READ,
+            handler=None,  # type: ignore[arg-type]
+        )
+
+
+def test_normal_definition_rejects_non_callable_handler():
+    with pytest.raises(ValueError, match="handler"):
+        ToolDefinition(
+            name="get_warranty_status",
+            risk=RiskLevel.READ,
+            handler="not callable",  # type: ignore[arg-type]
+        )
+
+
+def test_normal_definition_accepts_callable_handler():
+    def get_warranty_status(serial_number: str) -> dict[str, str]:
+        return {"serial_number": serial_number}
+
+    tool = ToolDefinition(
+        name="get_warranty_status",
+        risk=RiskLevel.READ,
+        handler=get_warranty_status,
+    )
+
+    assert tool.handler is get_warranty_status
+
+
+def test_metadata_only_definition_is_clearly_not_executable():
+    tool = ToolDefinition.metadata_only("get_warranty_status", RiskLevel.READ)
+
+    assert tool.handler is None
+    assert not callable(tool.handler)
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
