@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 
 from .models import RetrievalResult
@@ -31,9 +32,13 @@ class SearchOutcome:
 
 def detect_brand(query: str) -> str | None:
     normalized = query.lower()
-    if any(token in normalized for token in ("iphone", "苹果手机", "苹果 手机", "ios", "apple")):
+    if any(token in normalized for token in ("苹果手机", "苹果 手机")) or re.search(
+        r"(?<![a-z])(?:iphone|ios|apple)(?![a-z])", normalized
+    ):
         return "apple"
-    if any(token in normalized for token in ("拯救者", "legion", "联想电脑", "联想 笔记本")):
+    if any(token in normalized for token in ("拯救者", "联想电脑", "联想 笔记本")) or re.search(
+        r"(?<![a-z])(?:legion|lenovo)(?![a-z])", normalized
+    ):
         return "lenovo"
     return None
 
@@ -100,7 +105,7 @@ class KnowledgeService:
                 "知识库中暂时没有足够可靠的答案，我不会猜测具体售后结论。"
                 f"请通过 {label} 官方支持继续确认：{support}"
             )
-        lines = ["当前处于 Demo 降级模式，以下回答直接依据本地官方资料摘要："]
+        lines = ["当前处于 Demo 降级模式，以下回答直接依据已检索的官方资料摘要："]
         for citation, result in zip(outcome.citations, outcome.results):
             lines.append(f"- {result.chunk.content} [{citation.number}]")
         lines.append("来源：")

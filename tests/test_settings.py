@@ -99,3 +99,11 @@ def test_web_search_rejects_unknown_provider(monkeypatch, tmp_path):
 
     with pytest.raises(SettingsError, match="WEB_SEARCH_PROVIDER"):
         Settings.from_env(load_file=False).validate()
+
+
+def test_web_search_rejects_more_than_three_results(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("WEB_SEARCH_MAX_RESULTS", "4")
+
+    with pytest.raises(SettingsError, match="WEB_SEARCH_MAX_RESULTS"):
+        Settings.from_env(load_file=False).validate()

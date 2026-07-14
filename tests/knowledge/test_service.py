@@ -1,5 +1,5 @@
 from knowledge.models import KnowledgeChunk, RetrievalResult
-from knowledge.service import KnowledgeService
+from knowledge.service import KnowledgeService, detect_brand
 
 
 def _result(brand="apple", score=0.8, url="https://support.apple.com/x", title="电池"):
@@ -62,6 +62,8 @@ def test_fallback_answer_contains_numbered_citation():
     answer = service.build_fallback_answer("iPhone 电池", outcome)
 
     assert "Demo 降级模式" in answer
+    assert "已检索的官方资料摘要" in answer
+    assert "本地官方资料" not in answer
     assert "[1]" in answer
     assert "https://support.apple.com/x" in answer
 
@@ -122,3 +124,9 @@ def test_empty_web_fallback_preserves_empty_outcome():
 
     assert outcome.results == ()
     assert outcome.citations == ()
+
+
+def test_english_brand_detection_does_not_match_inside_other_words():
+    assert detect_brand("pineapple recipes") is None
+    assert detect_brand("Apple support") == "apple"
+    assert detect_brand("iPhone17 models") == "apple"

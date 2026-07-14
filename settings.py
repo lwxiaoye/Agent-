@@ -144,6 +144,8 @@ class Settings:
             raise SettingsError("WEB_SEARCH_PROVIDER must be tavily")
         if self.web_search_enabled and not self.tavily_api_key:
             raise SettingsError("TAVILY_API_KEY is required when web search is enabled")
+        if self.web_search_max_results > 3:
+            raise SettingsError("WEB_SEARCH_MAX_RESULTS must be between 1 and 3")
         return self
 
     def with_paths_resolved(self, root: Path) -> "Settings":

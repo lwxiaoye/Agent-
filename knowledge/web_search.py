@@ -22,7 +22,11 @@ BRAND_DOMAINS = {
 
 
 def _is_allowed_https_url(url: str, domains: tuple[str, ...]) -> bool:
+    if "\\" in url or any(character.isspace() for character in url):
+        return False
     parsed = urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        return False
     hostname = (parsed.hostname or "").lower().rstrip(".")
     return parsed.scheme == "https" and any(
         hostname == domain or hostname.endswith(f".{domain}") for domain in domains
@@ -40,7 +44,7 @@ class TavilyWebSearch:
     ) -> None:
         self.api_key = api_key
         self.timeout = timeout
-        self.max_results = max_results
+        self.max_results = min(max(1, int(max_results)), 3)
         self.session = session or requests.Session()
 
     def search(self, query: str, brand: str | None) -> list[RetrievalResult]:
@@ -79,9 +83,14 @@ class TavilyWebSearch:
                 break
             if not isinstance(raw, dict):
                 continue
-            title = str(raw.get("title", "")).strip()
-            url = str(raw.get("url", "")).strip()
-            content = str(raw.get("content", "")).strip()
+            raw_title = raw.get("title")
+            raw_url = raw.get("url")
+            raw_content = raw.get("content")
+            if not all(isinstance(value, str) for value in (raw_title, raw_url, raw_content)):
+                continue
+            title = raw_title.strip()[:300]
+            url = raw_url.strip()
+            content = raw_content.strip()[:4000]
             if not title or not content or not _is_allowed_https_url(url, domains):
                 continue
             try:

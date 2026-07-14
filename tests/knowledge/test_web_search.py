@@ -81,3 +81,29 @@ def test_malformed_result_does_not_hide_later_valid_result():
 
     assert len(results) == 1
     assert results[0].chunk.source_url == "https://support.apple.com/zh-cn/"
+
+
+def test_browser_ambiguous_backslash_url_is_rejected():
+    session = FakeSession(FakeResponse({"results": [
+        {"title": "Spoofed", "url": "https://evil.example\\@apple.com/path", "content": "untrusted", "score": 0.9},
+    ]}))
+    search = TavilyWebSearch(api_key="secret", timeout=5, max_results=3, session=session)
+
+    assert search.search("iPhone", "apple") == []
+
+
+def test_non_string_fields_are_rejected_and_direct_limit_is_clamped():
+    session = FakeSession(FakeResponse({"results": [
+        {"title": None, "url": "https://apple.com/bad", "content": None, "score": 0.9},
+        *[
+            {"title": f"Valid {index}", "url": f"https://apple.com/{index}", "content": "official", "score": 0.8}
+            for index in range(5)
+        ],
+    ]}))
+    search = TavilyWebSearch(api_key="secret", timeout=5, max_results=99, session=session)
+
+    results = search.search("iPhone", "apple")
+
+    assert len(results) == 3
+    assert all(result.chunk.title.startswith("Valid") for result in results)
+    assert session.calls[0][1]["json"]["max_results"] == 3
