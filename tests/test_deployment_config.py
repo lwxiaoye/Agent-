@@ -18,6 +18,7 @@ def test_compose_has_exactly_two_hardened_services():
     assert "healthcheck" in compose["services"]["app"]
     assert "healthcheck" in compose["services"]["chroma"]
     assert compose["services"]["app"]["ports"] == ["127.0.0.1:5000:5000"]
+    assert compose["services"]["app"]["environment"]["CHROMA_MODE"] == "http"
     assert "ports" not in compose["services"]["chroma"]
 
 

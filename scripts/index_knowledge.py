@@ -21,13 +21,20 @@ def main() -> None:
         revision=settings.embedding_revision,
         batch_size=settings.embedding_batch_size,
     )
-    repository = ChromaKnowledgeRepository.from_http(
-        host=settings.chroma_host,
-        port=settings.chroma_port,
-        ssl=settings.chroma_ssl,
-        embeddings=embeddings,
-        collection_name=settings.chroma_collection,
-    )
+    if settings.chroma_mode == "persistent":
+        repository = ChromaKnowledgeRepository.from_persistent(
+            path=settings.app_data_dir / "chroma",
+            embeddings=embeddings,
+            collection_name=settings.chroma_collection,
+        )
+    else:
+        repository = ChromaKnowledgeRepository.from_http(
+            host=settings.chroma_host,
+            port=settings.chroma_port,
+            ssl=settings.chroma_ssl,
+            embeddings=embeddings,
+            collection_name=settings.chroma_collection,
+        )
     source_dir = root / "knowledge" / "sources"
     count = repository.rebuild(
         load_chunks([source_dir / "apple_iphone_zh_cn.json", source_dir / "lenovo_legion_zh_cn.json"])

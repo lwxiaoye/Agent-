@@ -1,5 +1,7 @@
+import pytest
+
 from knowledge.models import KnowledgeChunk
-from knowledge.repository import ChromaKnowledgeRepository
+from knowledge.repository import ChromaKnowledgeRepository, KnowledgeRepositoryError
 
 
 class FakeEmbeddings:
@@ -88,3 +90,42 @@ def test_search_applies_filter_and_converts_cosine_distance():
     assert results[0].chunk.brand == "apple"
     assert client.collection.last_query["where"] == {"brand": "apple"}
     assert repo.health()["status"] == "ok"
+
+
+def test_from_persistent_uses_configured_path(monkeypatch, tmp_path):
+    captured = {}
+
+    def persistent_client(*, path):
+        captured["path"] = path
+        return FakeClient()
+
+    monkeypatch.setattr("chromadb.PersistentClient", persistent_client)
+
+    repository = ChromaKnowledgeRepository.from_persistent(
+        path=tmp_path / "chroma",
+        embeddings=FakeEmbeddings(),
+        collection_name="support",
+    )
+
+    assert repository.collection_name == "support"
+    assert captured["path"] == str(tmp_path / "chroma")
+
+
+def test_from_http_reports_configured_endpoint(monkeypatch):
+    def unavailable_client(**_kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr("chromadb.HttpClient", unavailable_client)
+
+    with pytest.raises(
+        KnowledgeRepositoryError, match=r"http://db\.local:8000"
+    ) as error:
+        ChromaKnowledgeRepository.from_http(
+            host="db.local",
+            port=8000,
+            ssl=False,
+            embeddings=FakeEmbeddings(),
+            collection_name="support",
+        )
+
+    assert isinstance(error.value.__cause__, RuntimeError)

@@ -16,6 +16,7 @@ def test_settings_defaults_are_safe(monkeypatch, tmp_path):
 
     assert settings.deepseek_base_url == "https://api.deepseek.com"
     assert settings.deepseek_model == "deepseek-v4-flash"
+    assert settings.chroma_mode == "persistent"
     assert settings.chroma_host == "127.0.0.1"
     assert settings.chroma_port == 8000
     assert settings.database_path == tmp_path / "conversations.sqlite3"
@@ -64,4 +65,12 @@ def test_production_validation_requires_secret_key(monkeypatch, tmp_path):
     monkeypatch.delenv("FLASK_SECRET_KEY", raising=False)
 
     with pytest.raises(SettingsError, match="FLASK_SECRET_KEY"):
+        Settings.from_env(load_file=False).validate()
+
+
+def test_settings_reject_invalid_chroma_mode(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CHROMA_MODE", "automatic")
+
+    with pytest.raises(SettingsError, match="CHROMA_MODE"):
         Settings.from_env(load_file=False).validate()

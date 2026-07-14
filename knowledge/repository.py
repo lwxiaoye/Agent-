@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Iterable
 
 from .models import KnowledgeChunk, RetrievalResult
@@ -34,7 +35,28 @@ class ChromaKnowledgeRepository:
     ) -> "ChromaKnowledgeRepository":
         import chromadb
 
-        client = chromadb.HttpClient(host=host, port=port, ssl=ssl)
+        scheme = "https" if ssl else "http"
+        endpoint = f"{scheme}://{host}:{port}"
+        try:
+            client = chromadb.HttpClient(host=host, port=port, ssl=ssl)
+            return cls(client, embeddings, collection_name)
+        except Exception as exc:
+            raise KnowledgeRepositoryError(
+                f"Unable to connect to Chroma at {endpoint}. "
+                "Start the Chroma service or inspect its logs and configuration."
+            ) from exc
+
+    @classmethod
+    def from_persistent(
+        cls,
+        *,
+        path: Path,
+        embeddings: Any,
+        collection_name: str,
+    ) -> "ChromaKnowledgeRepository":
+        import chromadb
+
+        client = chromadb.PersistentClient(path=str(path))
         return cls(client, embeddings, collection_name)
 
     def rebuild(self, chunks: Iterable[KnowledgeChunk]) -> int:

@@ -21,7 +21,21 @@ from settings import Settings
 LOGGER = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings, service, conversations, knowledge_repository) -> Flask:
+def create_app(
+    settings: Settings | None = None,
+    service=None,
+    conversations=None,
+    knowledge_repository=None,
+) -> Flask:
+    dependencies = (settings, service, conversations, knowledge_repository)
+    if all(dependency is None for dependency in dependencies):
+        return build_default_app()
+    if any(dependency is None for dependency in dependencies):
+        raise TypeError(
+            "create_app requires either no arguments or all dependencies: "
+            "settings, service, conversations, and knowledge_repository"
+        )
+
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=settings.flask_secret_key or "development-only-secret",
@@ -136,13 +150,20 @@ def build_default_app(settings: Settings | None = None, *, rebuild_knowledge: bo
         revision=settings.embedding_revision,
         batch_size=settings.embedding_batch_size,
     )
-    repository = ChromaKnowledgeRepository.from_http(
-        host=settings.chroma_host,
-        port=settings.chroma_port,
-        ssl=settings.chroma_ssl,
-        embeddings=embeddings,
-        collection_name=settings.chroma_collection,
-    )
+    if settings.chroma_mode == "persistent":
+        repository = ChromaKnowledgeRepository.from_persistent(
+            path=settings.app_data_dir / "chroma",
+            embeddings=embeddings,
+            collection_name=settings.chroma_collection,
+        )
+    else:
+        repository = ChromaKnowledgeRepository.from_http(
+            host=settings.chroma_host,
+            port=settings.chroma_port,
+            ssl=settings.chroma_ssl,
+            embeddings=embeddings,
+            collection_name=settings.chroma_collection,
+        )
     if rebuild_knowledge or repository.count() == 0:
         source_dir = root / "knowledge" / "sources"
         repository.rebuild(

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from app_factory import create_app
 from settings import Settings
 
@@ -83,3 +85,15 @@ def test_sessions_and_sources_routes(tmp_path):
     assert client.get(f"/api/sessions/{session_id}").status_code == 200
     assert client.delete(f"/api/sessions/{session_id}").status_code == 200
     assert client.get("/api/knowledge/sources").get_json()["sources"][0]["brand"] == "apple"
+
+
+def test_create_app_without_arguments_builds_default_app(monkeypatch):
+    expected = object()
+    monkeypatch.setattr("app_factory.build_default_app", lambda: expected)
+
+    assert create_app() is expected
+
+
+def test_create_app_rejects_partial_dependency_injection(tmp_path):
+    with pytest.raises(TypeError, match="all dependencies"):
+        create_app(_settings(tmp_path))

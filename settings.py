@@ -50,6 +50,7 @@ class Settings:
     deepseek_model: str
     http_timeout: int
     http_max_retries: int
+    chroma_mode: str
     chroma_host: str
     chroma_port: int
     chroma_ssl: bool
@@ -104,6 +105,7 @@ class Settings:
             deepseek_model=model,
             http_timeout=_positive_int("HTTP_TIMEOUT", 30),
             http_max_retries=_positive_int("HTTP_MAX_RETRIES", 3),
+            chroma_mode=os.getenv("CHROMA_MODE", "persistent").strip().lower(),
             chroma_host=os.getenv("CHROMA_HOST", "127.0.0.1"),
             chroma_port=_positive_int("CHROMA_PORT", 8000),
             chroma_ssl=_boolean("CHROMA_SSL", False),
@@ -126,6 +128,8 @@ class Settings:
             raise SettingsError("DEEPSEEK_BASE_URL must be an HTTP(S) URL")
         if not self.deepseek_model.strip():
             raise SettingsError("DEEPSEEK_MODEL must not be empty")
+        if self.chroma_mode not in {"persistent", "http"}:
+            raise SettingsError("CHROMA_MODE must be persistent or http")
         return self
 
     def with_paths_resolved(self, root: Path) -> "Settings":
