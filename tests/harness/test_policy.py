@@ -145,3 +145,58 @@ def test_forged_definition_with_unknown_risk_fails_closed(policy: PolicyEngine):
     )
 
     assert result is PolicyDecision.DENY
+
+
+def test_tool_definition_subclass_cannot_receive_policy_permission(
+    policy: PolicyEngine,
+):
+    class BypassDefinition(ToolDefinition):
+        def _validate(self, *, allow_metadata_only: bool) -> None:
+            pass
+
+    forged = object.__new__(BypassDefinition)
+    object.__setattr__(forged, "risk", RiskLevel.READ)
+    object.__setattr__(forged, "allowed_states", frozenset(CaseState))
+
+    result = policy.decide(
+        state=CaseState.WARRANTY_LOOKUP,
+        tool=forged,
+        identity_verified=True,
+    )
+
+    assert result is PolicyDecision.DENY
+
+
+def test_damaged_definition_missing_allowed_states_fails_closed(
+    policy: PolicyEngine,
+):
+    forged = object.__new__(ToolDefinition)
+    object.__setattr__(forged, "risk", RiskLevel.READ)
+
+    result = policy.decide(
+        state=CaseState.WARRANTY_LOOKUP,
+        tool=forged,
+        identity_verified=True,
+    )
+
+    assert result is PolicyDecision.DENY
+
+
+def test_damaged_definition_with_raising_allowed_states_fails_closed(
+    policy: PolicyEngine,
+):
+    class RaisingAllowedStates:
+        def __contains__(self, state: object) -> bool:
+            raise RuntimeError("damaged allowed states")
+
+    forged = object.__new__(ToolDefinition)
+    object.__setattr__(forged, "risk", RiskLevel.READ)
+    object.__setattr__(forged, "allowed_states", RaisingAllowedStates())
+
+    result = policy.decide(
+        state=CaseState.WARRANTY_LOOKUP,
+        tool=forged,
+        identity_verified=True,
+    )
+
+    assert result is PolicyDecision.DENY

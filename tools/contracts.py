@@ -31,7 +31,7 @@ class ToolDefinition:
 
     name: str
     risk: RiskLevel
-    handler: Callable[..., Any]
+    handler: Callable[..., Any] | None
     version: str = "1.0.0"
     input_model: type[Any] | None = None
     output_model: type[Any] | None = None
@@ -42,55 +42,13 @@ class ToolDefinition:
     max_retries: int | None = None
 
     def __post_init__(self) -> None:
-        self._validate(allow_metadata_only=False)
+        _validate_tool_definition(self, allow_metadata_only=False)
 
-    def _validate(self, *, allow_metadata_only: bool) -> None:
-        if not isinstance(self.name, str) or not _NAME_PATTERN.fullmatch(self.name):
-            raise ValueError("tool name must be a non-empty identifier")
-        if not isinstance(self.risk, RiskLevel):
-            raise ValueError("tool risk must be a RiskLevel")
-        if not isinstance(self.version, str) or not _VERSION_PATTERN.fullmatch(
-            self.version
-        ):
-            raise ValueError("tool version must use MAJOR.MINOR.PATCH integers")
-        if self.input_model is not None and not isinstance(self.input_model, type):
-            raise ValueError("input model must be a model type or None")
-        if self.output_model is not None and not isinstance(self.output_model, type):
-            raise ValueError("output model must be a model type or None")
+    @property
+    def is_executable(self) -> bool:
+        """Whether this definition has a callable execution handler."""
 
-        try:
-            allowed_states = frozenset(self.allowed_states)
-        except TypeError as exc:
-            raise ValueError("allowed states must be an iterable of CaseState values") from exc
-        if any(not isinstance(state, CaseState) for state in allowed_states):
-            raise ValueError("allowed states must contain only CaseState values")
-        object.__setattr__(self, "allowed_states", allowed_states)
-
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, (int, float))
-            or not math.isfinite(self.timeout_seconds)
-            or self.timeout_seconds <= 0
-        ):
-            raise ValueError("tool timeout must be a positive finite number")
-
-        expected_retries = 1 if self.risk is RiskLevel.READ else 0
-        retries = expected_retries if self.max_retries is None else self.max_retries
-        if (
-            isinstance(retries, bool)
-            or not isinstance(retries, int)
-            or retries != expected_retries
-        ):
-            raise ValueError(
-                f"{self.risk.value} tools require a retry count of "
-                f"{expected_retries}"
-            )
-        object.__setattr__(self, "max_retries", retries)
-
-        if not callable(self.handler) and not (
-            allow_metadata_only and self.handler is None
-        ):
-            raise ValueError("tool handler must be callable")
+        return callable(self.handler)
 
     @classmethod
     def metadata_only(
@@ -125,5 +83,68 @@ class ToolDefinition:
         }
         for field_name, value in values.items():
             object.__setattr__(definition, field_name, value)
-        definition._validate(allow_metadata_only=True)
+        _validate_tool_definition(definition, allow_metadata_only=True)
         return definition
+
+
+def _validate_tool_definition(
+    definition: ToolDefinition, *, allow_metadata_only: bool
+) -> None:
+    """Validate a definition without dynamically dispatching to subclasses."""
+
+    if not isinstance(definition.name, str) or not _NAME_PATTERN.fullmatch(
+        definition.name
+    ):
+        raise ValueError("tool name must be a non-empty identifier")
+    if not isinstance(definition.risk, RiskLevel):
+        raise ValueError("tool risk must be a RiskLevel")
+    if not isinstance(definition.version, str) or not _VERSION_PATTERN.fullmatch(
+        definition.version
+    ):
+        raise ValueError("tool version must use MAJOR.MINOR.PATCH integers")
+    if definition.input_model is not None and not isinstance(
+        definition.input_model, type
+    ):
+        raise ValueError("input model must be a model type or None")
+    if definition.output_model is not None and not isinstance(
+        definition.output_model, type
+    ):
+        raise ValueError("output model must be a model type or None")
+
+    try:
+        allowed_states = frozenset(definition.allowed_states)
+    except TypeError as exc:
+        raise ValueError("allowed states must be an iterable of CaseState values") from exc
+    if any(not isinstance(state, CaseState) for state in allowed_states):
+        raise ValueError("allowed states must contain only CaseState values")
+    object.__setattr__(definition, "allowed_states", allowed_states)
+
+    if (
+        isinstance(definition.timeout_seconds, bool)
+        or not isinstance(definition.timeout_seconds, (int, float))
+        or not math.isfinite(definition.timeout_seconds)
+        or definition.timeout_seconds <= 0
+    ):
+        raise ValueError("tool timeout must be a positive finite number")
+
+    expected_retries = 1 if definition.risk is RiskLevel.READ else 0
+    retries = (
+        expected_retries
+        if definition.max_retries is None
+        else definition.max_retries
+    )
+    if (
+        isinstance(retries, bool)
+        or not isinstance(retries, int)
+        or retries != expected_retries
+    ):
+        raise ValueError(
+            f"{definition.risk.value} tools require a retry count of "
+            f"{expected_retries}"
+        )
+    object.__setattr__(definition, "max_retries", retries)
+
+    if not callable(definition.handler) and not (
+        allow_metadata_only and definition.handler is None
+    ):
+        raise ValueError("tool handler must be callable")

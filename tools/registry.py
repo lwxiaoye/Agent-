@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Mapping
 
-from tools.contracts import ToolDefinition
+from tools.contracts import ToolDefinition, _validate_tool_definition
 
 
 ToolKey = tuple[str, str]
@@ -29,8 +29,14 @@ class ToolRegistry:
 
         if self._frozen:
             raise RuntimeError("tool registry is frozen")
-        if not isinstance(tool, ToolDefinition):
-            raise TypeError("registry entries must be ToolDefinition instances")
+        if type(tool) is not ToolDefinition:
+            raise TypeError("registry entries must be exact ToolDefinition instances")
+        try:
+            _validate_tool_definition(tool, allow_metadata_only=True)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("invalid tool definition") from exc
         key = (tool.name, tool.version)
         if key in self._definitions:
             raise ValueError(
@@ -61,6 +67,18 @@ class ToolRegistry:
         if not matches:
             raise KeyError(f"tool {name!r} is not registered")
         return max(matches, key=lambda tool: _semantic_version(tool.version))
+
+    def get_executable(
+        self, name: str, *, version: str | None = None
+    ) -> ToolDefinition:
+        """Get a definition only when it has a callable execution handler."""
+
+        tool = self.get(name, version=version)
+        if not tool.is_executable:
+            raise ValueError(
+                f"tool {tool.name!r} version {tool.version!r} is not executable"
+            )
+        return tool
 
 
 def _semantic_version(version: str) -> tuple[int, int, int]:

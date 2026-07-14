@@ -23,14 +23,18 @@ class PolicyEngine:
         tool: ToolDefinition,
         identity_verified: bool,
     ) -> PolicyDecision:
-        if not isinstance(state, CaseState) or not isinstance(tool, ToolDefinition):
+        if not isinstance(state, CaseState) or type(tool) is not ToolDefinition:
             return PolicyDecision.DENY
-        risk = getattr(tool, "risk", None)
+        try:
+            risk = tool.risk
+            allowed = state in tool.allowed_states
+        except Exception:
+            return PolicyDecision.DENY
         if not isinstance(risk, RiskLevel):
             return PolicyDecision.DENY
         if risk is RiskLevel.FORBIDDEN:
             return PolicyDecision.DENY
-        if state not in tool.allowed_states:
+        if not allowed:
             return PolicyDecision.DENY
         if risk is RiskLevel.PASSTHROUGH:
             return PolicyDecision.PASSTHROUGH

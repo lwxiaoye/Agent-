@@ -72,12 +72,86 @@ def test_normal_definition_accepts_callable_handler():
 
     assert tool.handler is get_warranty_status
 
+    assert tool.is_executable is True
+
 
 def test_metadata_only_definition_is_clearly_not_executable():
     tool = ToolDefinition.metadata_only("get_warranty_status", RiskLevel.READ)
 
     assert tool.handler is None
     assert not callable(tool.handler)
+    assert tool.is_executable is False
+
+
+def test_registry_get_executable_rejects_metadata_only_definition():
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition.metadata_only("get_warranty_status", RiskLevel.READ)
+    )
+
+    with pytest.raises(ValueError, match="not executable"):
+        registry.get_executable("get_warranty_status")
+
+
+def test_registry_get_executable_returns_callable_definition():
+    registry = ToolRegistry()
+
+    def get_warranty_status(serial_number: str) -> dict[str, str]:
+        return {"serial_number": serial_number}
+
+    tool = ToolDefinition(
+        name="get_warranty_status",
+        risk=RiskLevel.READ,
+        handler=get_warranty_status,
+    )
+    registry.register(tool)
+
+    assert registry.get_executable("get_warranty_status") is tool
+
+
+def test_subclass_cannot_override_definition_validation():
+    class BypassDefinition(ToolDefinition):
+        def _validate(self, *, allow_metadata_only: bool) -> None:
+            pass
+
+    with pytest.raises(ValueError, match="name"):
+        BypassDefinition(
+            name="",
+            risk=RiskLevel.READ,
+            handler=lambda: None,
+        )
+
+
+def test_registry_rejects_tool_definition_subclasses():
+    class BypassDefinition(ToolDefinition):
+        def _validate(self, *, allow_metadata_only: bool) -> None:
+            pass
+
+    forged = object.__new__(BypassDefinition)
+
+    registry = ToolRegistry()
+    with pytest.raises(TypeError, match="exact ToolDefinition"):
+        registry.register(forged)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value"),
+    [
+        ("name", ""),
+        ("version", "latest"),
+        ("risk", "read"),
+        ("handler", "not callable"),
+        ("timeout_seconds", 0),
+        ("max_retries", 2),
+    ],
+)
+def test_registry_revalidates_forged_definitions(field_name, invalid_value):
+    tool = ToolDefinition.metadata_only("get_warranty_status", RiskLevel.READ)
+    object.__setattr__(tool, field_name, invalid_value)
+
+    registry = ToolRegistry()
+    with pytest.raises(ValueError):
+        registry.register(tool)
 
 
 @pytest.mark.parametrize(
