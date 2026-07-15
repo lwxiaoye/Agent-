@@ -11,6 +11,7 @@ from threading import RLock
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
+from connectors.base import RepairDraft
 from harness.context import strict_json_snapshot
 from harness.store import FrozenJsonMapping, freeze_json_object, thaw_json
 
@@ -31,8 +32,11 @@ class ApprovalProposal:
     case_id: str
     case_version: int
     tool_name: str
+    tool_version: str
     argument_digest: str
     arguments: FrozenJsonMapping
+    approved_draft: RepairDraft | None
+    approved_draft_digest: str | None
     created_at: datetime
     expires_at: datetime
     proposal_digest: str
@@ -48,7 +52,12 @@ class ApprovalConfirmation:
 
 
 def _required_text(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip(): raise ApprovalInvalid("invalid_identity")
+    if type(value) is not str or not value.strip(): raise ApprovalInvalid("invalid_identity")
+    return value
+
+
+def _version(value: Any) -> int:
+    if type(value) is not int or value < 0: raise ApprovalInvalid("invalid_version")
     return value
 
 
@@ -65,6 +74,20 @@ def _arguments(value: Mapping[str, Any]) -> tuple[FrozenJsonMapping, str]:
         return freeze_json_object(snapshot), hashlib.sha256(encoded).hexdigest()
     except Exception:
         raise ApprovalInvalid("invalid_arguments") from None
+
+
+def _draft(value: Any) -> tuple[RepairDraft | None, str | None]:
+    if value is None: return None, None
+    if type(value) is not RepairDraft: raise ApprovalInvalid("invalid_draft")
+    try:
+        for item in (value.draft_ref,value.device_ref,value.issue_code,value.summary):
+            if type(item) is not str: raise TypeError
+        if type(value.created_at) is not datetime or value.created_at.tzinfo is None or value.created_at.utcoffset() is None: raise TypeError
+        snapshot=RepairDraft.model_validate(value.model_dump(mode="python"),strict=True)
+        payload=snapshot.model_dump(mode="json")
+        raw=json.dumps(payload,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()
+        return snapshot,hashlib.sha256(raw).hexdigest()
+    except Exception: raise ApprovalInvalid("invalid_draft") from None
 
 
 class ApprovalService:
@@ -89,15 +112,21 @@ class ApprovalService:
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
         return hmac.new(self._secret, raw, hashlib.sha256).hexdigest()
 
-    def propose(self, *, case_id: str, case_version: int, tool_name: str, arguments: Mapping[str, Any], ttl: timedelta = timedelta(minutes=15)) -> ApprovalProposal:
-        case_id = _required_text(case_id); tool_name = _required_text(tool_name)
-        if isinstance(case_version, bool) or not isinstance(case_version, int) or case_version < 0: raise ApprovalInvalid("invalid_version")
+    def propose(self, *, case_id: str, case_version: int, tool_name: str, tool_version: str,
+                arguments: Mapping[str, Any], approved_draft: RepairDraft | None = None,
+                ttl: timedelta = timedelta(minutes=15)) -> ApprovalProposal:
+        case_id = _required_text(case_id); tool_name = _required_text(tool_name); tool_version=_required_text(tool_version)
+        case_version=_version(case_version)
         if not isinstance(ttl, timedelta) or not timedelta(seconds=0) < ttl <= timedelta(hours=24): raise ApprovalInvalid("invalid_ttl")
         now = _utc(self._clock()); expires = now + ttl
         frozen, argument_digest = _arguments(arguments)
+        draft,draft_digest=_draft(approved_draft)
+        if tool_name == "create_repair_ticket":
+            if draft is None or thaw_json(frozen).get("draft_ref") != draft.draft_ref: raise ApprovalInvalid("invalid_draft")
+        elif draft is not None: raise ApprovalInvalid("unexpected_draft")
         proposal_id = str(uuid4())
-        payload = {"proposal_id":proposal_id,"case_id":case_id,"case_version":case_version,"tool_name":tool_name,"argument_digest":argument_digest,"arguments":thaw_json(frozen),"created_at":now.isoformat(),"expires_at":expires.isoformat()}
-        proposal = ApprovalProposal(proposal_id,case_id,case_version,tool_name,argument_digest,frozen,now,expires,self._sign(payload))
+        payload = {"proposal_id":proposal_id,"case_id":case_id,"case_version":case_version,"tool_name":tool_name,"tool_version":tool_version,"argument_digest":argument_digest,"arguments":thaw_json(frozen),"approved_draft_digest":draft_digest,"created_at":now.isoformat(),"expires_at":expires.isoformat()}
+        proposal = ApprovalProposal(proposal_id,case_id,case_version,tool_name,tool_version,argument_digest,frozen,draft,draft_digest,now,expires,self._sign(payload))
         with self._lock:
             self._proposals[proposal_id]=proposal; self._history.append(proposal)
         return proposal
@@ -105,7 +134,8 @@ class ApprovalService:
     def confirm(self, proposal: ApprovalProposal, *, approver_id: str) -> ApprovalConfirmation:
         approver_id = _required_text(approver_id)
         with self._lock:
-            issued = self._proposals.get(getattr(proposal,"proposal_id",None))
+            if type(proposal) is not ApprovalProposal or type(proposal.proposal_id) is not str: raise ApprovalInvalid("not_issued")
+            issued = self._proposals.get(proposal.proposal_id)
             if issued is not proposal or not self._valid_proposal(proposal): raise ApprovalInvalid("not_issued")
             if proposal.proposal_id in self._by_proposal: raise ApprovalAlreadyConfirmed()
             now = _utc(self._clock())
@@ -119,16 +149,34 @@ class ApprovalService:
 
     def _valid_proposal(self, p: ApprovalProposal) -> bool:
         try:
+            if (type(p) is not ApprovalProposal or type(p.proposal_id) is not str or type(p.case_id) is not str
+                    or type(p.case_version) is not int or type(p.tool_name) is not str or type(p.tool_version) is not str): return False
             _, digest = _arguments(thaw_json(p.arguments))
-            payload={"proposal_id":p.proposal_id,"case_id":p.case_id,"case_version":p.case_version,"tool_name":p.tool_name,"argument_digest":p.argument_digest,"arguments":thaw_json(p.arguments),"created_at":p.created_at.isoformat(),"expires_at":p.expires_at.isoformat()}
-            return digest == p.argument_digest and hmac.compare_digest(self._sign(payload),p.proposal_digest)
+            _,draft_digest=_draft(p.approved_draft)
+            payload={"proposal_id":p.proposal_id,"case_id":p.case_id,"case_version":p.case_version,"tool_name":p.tool_name,"tool_version":p.tool_version,"argument_digest":p.argument_digest,"arguments":thaw_json(p.arguments),"approved_draft_digest":p.approved_draft_digest,"created_at":p.created_at.isoformat(),"expires_at":p.expires_at.isoformat()}
+            valid_draft_digest = (p.approved_draft_digest is None and draft_digest is None) or (
+                type(p.approved_draft_digest) is str and type(draft_digest) is str
+                and hmac.compare_digest(draft_digest,p.approved_draft_digest))
+            return (type(p.argument_digest) is str and type(p.proposal_digest) is str
+                    and hmac.compare_digest(digest,p.argument_digest)
+                    and valid_draft_digest
+                    and hmac.compare_digest(self._sign(payload),p.proposal_digest))
         except Exception: return False
 
-    def assert_valid(self, confirmation: ApprovalConfirmation, *, case_id: str, case_version: int, tool_name: str, arguments: Mapping[str, Any], approver_id: str) -> None:
+    def assert_valid(self, confirmation: ApprovalConfirmation, *, case_id: str, case_version: int,
+                     tool_name: str, tool_version: str, arguments: Mapping[str, Any],
+                     approved_draft: RepairDraft | None, approver_id: str) -> None:
+        case_id=_required_text(case_id); case_version=_version(case_version); tool_name=_required_text(tool_name)
+        tool_version=_required_text(tool_version); approver_id=_required_text(approver_id)
+        _, supplied_draft_digest=_draft(approved_draft)
         with self._lock:
-            issued=self._confirmations.get(getattr(confirmation,"confirmation_id",None))
+            if type(confirmation) is not ApprovalConfirmation or type(confirmation.confirmation_id) is not str: raise ApprovalInvalid("not_issued")
+            issued=self._confirmations.get(confirmation.confirmation_id)
             if issued is not confirmation: raise ApprovalInvalid("not_issued")
+            if (type(confirmation.approver_id) is not str or type(confirmation.approval_digest) is not str
+                    or type(confirmation.confirmed_at) is not datetime): raise ApprovalInvalid("forged")
             p=confirmation.proposal
+            if type(p) is not ApprovalProposal or type(p.proposal_id) is not str: raise ApprovalInvalid("not_issued")
             if self._proposals.get(p.proposal_id) is not p or not self._valid_proposal(p): raise ApprovalInvalid("not_issued")
             expected=self._sign({"proposal_digest":p.proposal_digest,"approver_id":confirmation.approver_id,"confirmed_at":confirmation.confirmed_at.isoformat(),"confirmation_id":confirmation.confirmation_id})
             if not hmac.compare_digest(expected,confirmation.approval_digest): raise ApprovalInvalid("forged")
@@ -136,6 +184,10 @@ class ApprovalService:
             if now < p.created_at or now < confirmation.confirmed_at: raise ApprovalInvalid("clock_invalid")
             if now >= p.expires_at: raise ApprovalInvalid("expired")
             _, digest=_arguments(arguments)
-            if (case_id,case_version,tool_name,digest,approver_id)!=(p.case_id,p.case_version,p.tool_name,p.argument_digest,confirmation.approver_id): raise ApprovalInvalid("binding_mismatch")
+            if (not hmac.compare_digest(case_id,p.case_id) or case_version != p.case_version
+                    or not hmac.compare_digest(tool_name,p.tool_name) or not hmac.compare_digest(tool_version,p.tool_version)
+                    or not hmac.compare_digest(digest,p.argument_digest) or supplied_draft_digest != p.approved_draft_digest
+                    or not hmac.compare_digest(approver_id,confirmation.approver_id)):
+                raise ApprovalInvalid("binding_mismatch")
 
     create_proposal = propose
