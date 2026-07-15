@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from knowledge.models import KnowledgeChunk, RetrievalResult
-from skills_runtime.skills import phone_compare, web_search
+from skills_runtime.skills import knowledge_search, phone_compare, web_search
 
 
 def _result(title: str, url: str) -> RetrievalResult:
@@ -44,6 +44,18 @@ def test_web_search_limits_and_deduplicates_evidence():
     assert len(result.evidence) == 1
     assert result.evidence[0].trust == "web"
     assert search.calls == [("小米手机最新参数", None)]
+
+
+def test_knowledge_search_returns_local_citations_without_web_access():
+    class LocalKnowledge:
+        def search(self, query):
+            assert query == "iPhone 电池"
+            return type("Outcome", (), {"results": [_result("官方支持", "https://support.apple.com/zh-cn/")]})()
+
+    result = knowledge_search({"query": "iPhone 电池"}, knowledge=LocalKnowledge())
+
+    assert result.status == "ok"
+    assert result.evidence[0].trust == "local"
 
 
 def test_phone_compare_returns_evidence_for_both_models():

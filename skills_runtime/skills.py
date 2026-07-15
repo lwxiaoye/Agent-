@@ -36,7 +36,9 @@ def _query(arguments: dict[str, object]) -> str | None:
     return query if 1 <= len(query) <= 300 else None
 
 
-def _evidence(results, *, title_prefix: str = "") -> tuple[SkillEvidence, ...]:
+def _evidence(
+    results, *, title_prefix: str = "", trust: str | None = None
+) -> tuple[SkillEvidence, ...]:
     seen_urls: set[str] = set()
     items: list[SkillEvidence] = []
     for result in results:
@@ -51,7 +53,7 @@ def _evidence(results, *, title_prefix: str = "") -> tuple[SkillEvidence, ...]:
                 title=f"{title_prefix} · {chunk.title}" if title_prefix else chunk.title,
                 url=chunk.source_url,
                 content=chunk.content[:4_000],
-                trust="official" if _is_official(chunk.source_url) else "web",
+                trust=trust or ("official" if _is_official(chunk.source_url) else "web"),
                 retrieved_at=chunk.retrieved_at or date.today().isoformat(),
             )
         )
@@ -68,6 +70,19 @@ def web_search(arguments: dict[str, object], *, provider) -> SkillExecution:
         return SkillExecution.ok(_evidence(provider.search(query, None)))
     except Exception:
         return SkillExecution.unavailable("search_unavailable")
+
+
+def knowledge_search(arguments: dict[str, object], *, knowledge) -> SkillExecution:
+    """Return bounded citations from the local curated knowledge repository."""
+
+    query = _query(arguments)
+    if query is None:
+        return SkillExecution(status="invalid", diagnostic="invalid_arguments")
+    try:
+        outcome = knowledge.search(query)
+        return SkillExecution.ok(_evidence(outcome.results, trust="local"))
+    except Exception:
+        return SkillExecution.unavailable("knowledge_unavailable")
 
 
 def phone_compare(arguments: dict[str, object], *, provider) -> SkillExecution:
