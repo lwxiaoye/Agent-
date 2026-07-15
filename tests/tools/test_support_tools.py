@@ -1,7 +1,7 @@
 import inspect
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from connectors.base import RepairDraft, SupportScope
 from connectors.mock.support import MockSupportConnector
@@ -99,21 +99,31 @@ def test_handlers_validate_typed_inputs_and_outputs():
 
 
 def test_create_input_excludes_protected_runtime_arguments_and_handler_requires_context():
-    registry = build_support_tool_registry(MockSupportConnector())
+    connector = MockSupportConnector()
+    registry = build_support_tool_registry(connector)
     tool = registry.get_executable("create_repair_ticket")
-    assert set(tool.input_model.model_fields) == {"draft"}
+    assert set(tool.input_model.model_fields) == {"draft_ref"}
     assert not {"tenant_id", "customer_ref", "idempotency_key"} & set(
         tool.input_model.model_fields
     )
     params = inspect.signature(tool.handler).parameters
     assert set(params) == {"request", "execution_context"}
 
-    connector = MockSupportConnector()
     device = connector.validate_device(scope=SCOPE, serial_number="APL-0001")
     draft = connector.draft_repair_ticket(
         scope=SCOPE, device_ref=device.device_ref, issue_code="NO_CHARGE"
     )
-    request = tool.input_model(draft=draft)
+    request = tool.input_model(draft_ref=draft.draft_ref)
+    with pytest.raises(ValidationError):
+        tool.input_model(
+            draft={
+                "draft_ref": "forged",
+                "device_ref": device.device_ref,
+                "issue_code": "NO_CHARGE",
+                "summary": "arbitrary 2099 summary",
+                "created_at": "2099-01-01T00:00:00Z",
+            }
+        )
     with pytest.raises(ValueError, match="idempotency"):
         tool.handler(request, execution_context=CONTEXT)
     result = tool.handler(request, execution_context=WRITE_CONTEXT)

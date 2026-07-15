@@ -56,7 +56,7 @@ class DraftRepairInput(ToolInput):
 
 class CreateRepairInput(ToolInput):
     # Identity and idempotency are injected by the trusted harness, never the model.
-    draft: RepairDraft
+    draft_ref: Annotated[str, Field(min_length=1, max_length=128)]
 
 
 class GetRepairInput(ToolInput):
@@ -87,7 +87,7 @@ def build_support_tool_registry(connector: SupportConnector) -> ToolRegistry:
     def create(request: CreateRepairInput, *, execution_context: SupportExecutionContext) -> RepairTicket:
         if execution_context.idempotency_key is None:
             raise ValueError("trusted execution context requires idempotency key")
-        return connector.create_repair_ticket(scope=execution_context.scope, draft=request.draft, idempotency_key=execution_context.idempotency_key)
+        return connector.create_repair_ticket(scope=execution_context.scope, draft_ref=request.draft_ref, idempotency_key=execution_context.idempotency_key)
 
     def get_ticket(request: GetRepairInput, *, execution_context: SupportExecutionContext) -> RepairTicket:
         return connector.get_repair_ticket(scope=execution_context.scope, ticket_id=request.ticket_id)

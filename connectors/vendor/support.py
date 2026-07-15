@@ -138,6 +138,7 @@ class VendorSupportConnector:
         "draft_repair_ticket": "/v1/repair-drafts",
         "create_repair_ticket": "/v1/repair-tickets",
         "get_repair_ticket": "/v1/repair-tickets",
+        "get_repair_ticket_by_idempotency_key": "/v1/repair-tickets/idempotency-lookup",
         "search_knowledge": "/v1/knowledge",
         "request_human_handoff": "/v1/handoffs",
     }
@@ -207,6 +208,10 @@ class VendorSupportConnector:
         self._lock = RLock()
         self._device_owners: dict[str, tuple[str, str]] = {}
         self._ticket_owners: dict[str, tuple[str, str]] = {}
+        self._drafts_by_ref: dict[str, RepairDraft] = {}
+        self._draft_owners: dict[str, tuple[str, str]] = {}
+        self._tickets_by_idempotency: dict[tuple[str, str, str], RepairTicket] = {}
+        self._drafts_by_idempotency: dict[tuple[str, str, str], RepairDraft] = {}
 
     @classmethod
     def _valid_pinned_host(cls, host: str) -> bool:
@@ -355,7 +360,7 @@ class VendorSupportConnector:
                 try:
                     response.close()
                 except Exception:
-                    raise InvalidConnectorResponse("vendor response close failed") from None
+                    pass
 
     @staticmethod
     def _model(model_type, payload):
@@ -379,6 +384,8 @@ class VendorSupportConnector:
                 payload={"serial_number": serial_number},
             ),
         )
+        if device.serial_number != serial_number:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
         with self._lock:
             owner = self._device_owners.get(device.device_ref)
             if owner is not None and owner != self._scope_key(scope):
@@ -408,32 +415,90 @@ class VendorSupportConnector:
             RepairDraft,
             self._request("POST", "draft_repair_ticket", scope=scope, payload={"device_ref": device_ref, "issue_code": issue_code}),
         )
-        if result.device_ref != device_ref:
+        if result.device_ref != device_ref or result.issue_code != issue_code:
             raise InvalidConnectorResponse("vendor response reference mismatch") from None
         with self._lock:
             self._device_owners[device_ref] = self._scope_key(scope)
+            owner = self._draft_owners.get(result.draft_ref)
+            if owner is not None and owner != self._scope_key(scope):
+                raise NotFound("repair draft not found") from None
+            self._drafts_by_ref[result.draft_ref] = result
+            self._draft_owners[result.draft_ref] = self._scope_key(scope)
         return result
 
-    def create_repair_ticket(self, *, scope: SupportScope, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
-        if not isinstance(draft, RepairDraft):
-            raise InvalidConnectorResponse("invalid connector input") from None
-        _require_text_inputs(idempotency_key)
+    def create_repair_ticket(self, *, scope: SupportScope, draft_ref: str, idempotency_key: str) -> RepairTicket:
+        _require_text_inputs(draft_ref, idempotency_key)
+        scope_key = self._scope_key(scope)
         with self._lock:
+            draft = self._drafts_by_ref.get(draft_ref)
+            if draft is None or self._draft_owners.get(draft_ref) != scope_key:
+                raise NotFound("repair draft not found") from None
             self._assert_owner(self._device_owners, draft.device_ref, scope)
+            self._drafts_by_idempotency[(*scope_key, idempotency_key)] = draft
         result = self._model(
             RepairTicket,
             self._request(
                 "POST", "create_repair_ticket", scope=scope,
-                payload={"draft": draft.model_dump(mode="json")},
+                payload={"draft_ref": draft_ref},
                 idempotency_key=idempotency_key, write=True,
             ),
         )
-        if result.device_ref != draft.device_ref or result.issue_code != draft.issue_code:
+        if (
+            result.draft_ref != draft.draft_ref
+            or result.device_ref != draft.device_ref
+            or result.issue_code != draft.issue_code
+        ):
             raise InvalidConnectorResponse("vendor response reference mismatch") from None
         with self._lock:
             self._device_owners[draft.device_ref] = self._scope_key(scope)
             self._ticket_owners[result.ticket_id] = self._scope_key(scope)
+            self._tickets_by_idempotency[(*scope_key, idempotency_key)] = result
         return result
+
+    def get_repair_ticket_by_idempotency_key(
+        self, *, scope: SupportScope, idempotency_key: str
+    ) -> RepairTicket | None:
+        _require_text_inputs(idempotency_key)
+        scope_key = self._scope_key(scope)
+        scoped_key = (*scope_key, idempotency_key)
+        try:
+            payload = self._request(
+                "POST",
+                "get_repair_ticket_by_idempotency_key",
+                scope=scope,
+                payload={"idempotency_key": idempotency_key},
+                write=True,
+            )
+            if not isinstance(payload, dict) or type(payload.get("found")) is not bool:
+                raise InvalidConnectorResponse("vendor response failed schema validation") from None
+            if payload["found"] is False:
+                if set(payload) != {"found"}:
+                    raise InvalidConnectorResponse("vendor response failed schema validation") from None
+                if scoped_key in self._tickets_by_idempotency:
+                    raise InvalidConnectorResponse("vendor response reference mismatch") from None
+                return None
+            if set(payload) != {"found", "ticket"}:
+                raise InvalidConnectorResponse("vendor response failed schema validation") from None
+            ticket = self._model(RepairTicket, payload["ticket"])
+            expected_draft = self._drafts_by_idempotency.get(scoped_key)
+            known_ticket = self._tickets_by_idempotency.get(scoped_key)
+            if expected_draft is not None and (
+                ticket.draft_ref != expected_draft.draft_ref
+                or ticket.device_ref != expected_draft.device_ref
+                or ticket.issue_code != expected_draft.issue_code
+            ):
+                raise InvalidConnectorResponse("vendor response reference mismatch") from None
+            if known_ticket is not None and ticket != known_ticket:
+                raise InvalidConnectorResponse("vendor response reference mismatch") from None
+            with self._lock:
+                owner = self._ticket_owners.get(ticket.ticket_id)
+                if owner is not None and owner != scope_key:
+                    raise NotFound("repair ticket not found") from None
+                self._ticket_owners[ticket.ticket_id] = scope_key
+                self._tickets_by_idempotency[scoped_key] = ticket
+            return ticket
+        except (ConnectorTimeout, InvalidConnectorResponse, NotFound):
+            raise UncertainWrite("idempotency lookup outcome is uncertain") from None
 
     def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
         _require_text_inputs(ticket_id)
@@ -456,11 +521,16 @@ class VendorSupportConnector:
         payload = self._request("GET", "search_knowledge", scope=scope, params={"query": query, "limit": limit})
         if not isinstance(payload, list):
             raise InvalidConnectorResponse("vendor response failed schema validation") from None
+        if len(payload) > limit:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
         return tuple(self._model(KnowledgeHit, item) for item in payload)
 
     def request_human_handoff(self, *, scope: SupportScope, reason_code: str, summary: str) -> HandoffReceipt:
         _require_text_inputs(reason_code, summary)
-        return self._model(
+        result = self._model(
             HandoffReceipt,
             self._request("POST", "request_human_handoff", scope=scope, payload={"reason_code": reason_code, "summary": summary}),
         )
+        if result.reason_code != reason_code:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
+        return result

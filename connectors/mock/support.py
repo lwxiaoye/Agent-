@@ -72,6 +72,8 @@ class MockSupportConnector:
         self._tickets_by_key: dict[tuple[str, str, str], tuple[str, RepairTicket]] = {}
         self._tickets_by_id: dict[str, RepairTicket] = {}
         self._ticket_owners: dict[str, tuple[str, str]] = {}
+        self._drafts_by_ref: dict[str, RepairDraft] = {}
+        self._draft_owners: dict[str, tuple[str, str]] = {}
         self._uncertain_reported: set[tuple[str, str, str]] = set()
 
     @staticmethod
@@ -117,22 +119,35 @@ class MockSupportConnector:
             "OTHER": "Other device issue",
         }
         try:
-            return RepairDraft(
+            scope_key = self._scope_key(scope)
+            draft_digest = hashlib.sha256(
+                ("\n".join((*scope_key, device_ref, issue_code))).encode()
+            ).hexdigest()
+            draft = RepairDraft(
+                draft_ref=f"D-{draft_digest[:20]}",
                 device_ref=device_ref,
                 issue_code=issue_code,
                 summary=summaries[issue_code],
                 created_at=self._clock(),
             )
+            with self._lock:
+                self._drafts_by_ref[draft.draft_ref] = draft
+                self._draft_owners[draft.draft_ref] = scope_key
+            return draft.model_copy(deep=True)
         except (KeyError, ValidationError) as exc:
             raise ValueError("unsupported issue code") from exc
 
-    def create_repair_ticket(self, *, scope: SupportScope, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
-        if not isinstance(draft, RepairDraft):
-            raise ValueError("draft must be a RepairDraft")
+    def create_repair_ticket(self, *, scope: SupportScope, draft_ref: str, idempotency_key: str) -> RepairTicket:
+        if not isinstance(draft_ref, str):
+            raise NotFound("repair draft not found")
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128:
             raise ValueError("invalid idempotency key")
-        self._require_device(scope, draft.device_ref)
         scope_key = self._scope_key(scope)
+        with self._lock:
+            draft = self._drafts_by_ref.get(draft_ref)
+            if draft is None or self._draft_owners.get(draft_ref) != scope_key:
+                raise NotFound("repair draft not found")
+        self._require_device(scope, draft.device_ref)
         scoped_idempotency_key = (*scope_key, idempotency_key)
         canonical = json.dumps(
             draft.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
@@ -153,6 +168,7 @@ class MockSupportConnector:
                 raise PermissionDenied("connector permission denied")
             ticket = RepairTicket(
                 ticket_id=f"R-{digest[:20]}",
+                draft_ref=draft.draft_ref,
                 device_ref=draft.device_ref,
                 issue_code=draft.issue_code,
                 status="created",
@@ -168,6 +184,21 @@ class MockSupportConnector:
                 self._uncertain_reported.add(scoped_idempotency_key)
                 raise UncertainWrite("write outcome is uncertain; retry by idempotency key")
             return ticket.model_copy(deep=True)
+
+    def get_repair_ticket_by_idempotency_key(
+        self, *, scope: SupportScope, idempotency_key: str
+    ) -> RepairTicket | None:
+        if self._failure_modes.get("get_repair_ticket_by_idempotency_key") in {
+            "timeout",
+            "uncertain-write",
+        }:
+            raise UncertainWrite("idempotency lookup outcome is uncertain")
+        if self._failure_modes.get("get_repair_ticket_by_idempotency_key") == "permission":
+            raise PermissionDenied("connector permission denied")
+        scoped_key = (*self._scope_key(scope), idempotency_key)
+        with self._lock:
+            found = self._tickets_by_key.get(scoped_key)
+            return None if found is None else found[1].model_copy(deep=True)
 
     def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
         self._fail_read("get_repair_ticket")

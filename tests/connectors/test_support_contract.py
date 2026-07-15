@@ -35,12 +35,15 @@ def assert_support_connector_contract(connector):
         scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
     )
     created = connector.create_repair_ticket(
-        scope=SCOPE_1, draft=draft, idempotency_key="case-1:create:v1"
+        scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="case-1:create:v1"
     )
     repeated = connector.create_repair_ticket(
-        scope=SCOPE_1, draft=draft, idempotency_key="case-1:create:v1"
+        scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="case-1:create:v1"
     )
     assert repeated.ticket_id == created.ticket_id
+    assert connector.get_repair_ticket_by_idempotency_key(
+        scope=SCOPE_1, idempotency_key="case-1:create:v1"
+    ) == created
     assert connector.get_repair_ticket(scope=SCOPE_1, ticket_id=created.ticket_id) == created
     assert connector.search_knowledge(scope=SCOPE_1, query="battery", limit=2)
     assert connector.request_human_handoff(
@@ -65,6 +68,7 @@ def test_snapshots_are_strict_frozen_and_require_aware_times():
         DeviceSnapshot.model_validate({**device.model_dump(), "extra": "no"})
     with pytest.raises(ValidationError):
         RepairDraft(
+            draft_ref="draft-1",
             device_ref="device-1",
             issue_code="NO_CHARGE",
             summary="Battery will not charge",
@@ -103,21 +107,20 @@ def test_mock_idempotency_conflict_and_concurrent_deduplication():
         tickets = list(
             pool.map(
                 lambda _: connector.create_repair_ticket(
-                    scope=SCOPE_1, draft=draft, idempotency_key="case-concurrent:create:v1"
+                    scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="case-concurrent:create:v1"
                 ),
                 range(24),
             )
         )
     assert len({ticket.ticket_id for ticket in tickets}) == 1
 
-    conflicting = draft.model_copy(update={"issue_code": "SCREEN_DAMAGE"})
-    with pytest.raises(IdempotencyConflict):
+    with pytest.raises(NotFound):
         connector.create_repair_ticket(
-            scope=SCOPE_1, draft=conflicting, idempotency_key="case-concurrent:create:v1"
+            scope=SCOPE_1, draft_ref="draft-forged-2099", idempotency_key="case-concurrent:create:v1"
         )
     with pytest.raises(NotFound):
         connector.create_repair_ticket(
-            scope=SCOPE_2, draft=draft, idempotency_key="case-concurrent:create:v1"
+            scope=SCOPE_2, draft_ref=draft.draft_ref, idempotency_key="case-concurrent:create:v1"
         )
     with pytest.raises(NotFound):
         connector.get_warranty_status(scope=SCOPE_2, device_ref=device.device_ref)
@@ -137,12 +140,27 @@ def test_mock_uncertain_write_commits_once_and_retry_recovers():
     )
     with pytest.raises(UncertainWrite):
         connector.create_repair_ticket(
-            scope=SCOPE_1, draft=draft, idempotency_key="case-uncertain:create:v1"
+            scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="case-uncertain:create:v1"
         )
-    recovered = connector.create_repair_ticket(
-        scope=SCOPE_1, draft=draft, idempotency_key="case-uncertain:create:v1"
+    recovered = connector.get_repair_ticket_by_idempotency_key(
+        scope=SCOPE_1, idempotency_key="case-uncertain:create:v1"
     )
+    assert recovered is not None
     assert connector.get_repair_ticket(scope=SCOPE_1, ticket_id=recovered.ticket_id) == recovered
+
+
+def test_mock_idempotency_lookup_has_found_absent_and_uncertain_results():
+    connector = MockSupportConnector()
+    assert connector.get_repair_ticket_by_idempotency_key(
+        scope=SCOPE_1, idempotency_key="definitely-absent"
+    ) is None
+    uncertain = MockSupportConnector(
+        failure_modes={"get_repair_ticket_by_idempotency_key": "uncertain-write"}
+    )
+    with pytest.raises(UncertainWrite):
+        uncertain.get_repair_ticket_by_idempotency_key(
+            scope=SCOPE_1, idempotency_key="lookup-uncertain"
+        )
 
 
 @pytest.mark.parametrize(
@@ -166,6 +184,7 @@ class FakeResponse:
         raw_content=None,
         content_length=None,
         chunks=None,
+        close_error=None,
     ):
         import json
 
@@ -180,6 +199,7 @@ class FakeResponse:
         if content_length is not None:
             self.headers["Content-Length"] = str(content_length)
         self._chunks = chunks
+        self._close_error = close_error
         self.closed = False
 
     @property
@@ -192,6 +212,8 @@ class FakeResponse:
 
     def close(self):
         self.closed = True
+        if self._close_error is not None:
+            raise self._close_error
 
 
 class FakeSession:
@@ -217,10 +239,11 @@ def vendor_contract_responses():
     return [
         FakeResponse({"device_ref": "dev-apl", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "iPhone 15"}),
         FakeResponse({"device_ref": "dev-apl", "coverage": "active", "expires_at": "2027-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/warranties?device_ref=dev-apl"),
-        FakeResponse({"device_ref": "dev-apl", "issue_code": "NO_CHARGE", "summary": "No charge", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
-        FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
-        FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
-        FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets?ticket_id=R-1"),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "summary": "No charge", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup"),
+        FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets?ticket_id=R-1"),
         FakeResponse([{"article_id": "kb-1", "title": "Battery", "snippet": "Charge it", "score": 0.9}], url="https://support.vendor.test/v1/knowledge?query=battery&limit=2"),
         FakeResponse({"handoff_id": "H-1", "status": "requested", "reason_code": "CUSTOMER_REQUEST", "created_at": now}, url="https://support.vendor.test/v1/handoffs"),
     ]
@@ -239,6 +262,128 @@ def test_vendor_implements_shared_contract_with_scripted_session():
     assert all(call["timeout"] == (2.0, 5.0) for call in session.calls)
     assert all("secret" not in call["url"] for call in session.calls)
     assert all(response.closed for response in responses)
+
+
+def _vendor_with(responses):
+    return VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession(responses),
+    )
+
+
+def test_vendor_binds_validate_and_handoff_responses_to_requests():
+    validate = FakeResponse({"device_ref": "d", "serial_number": "OTHER", "manufacturer": "Apple", "model": "X"})
+    with pytest.raises(InvalidConnectorResponse):
+        _vendor_with([validate]).validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert validate.closed
+
+    handoff = FakeResponse({"handoff_id": "H-1", "status": "requested", "reason_code": "POLICY", "created_at": "2026-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/handoffs")
+    with pytest.raises(InvalidConnectorResponse):
+        _vendor_with([handoff]).request_human_handoff(scope=SCOPE_1, reason_code="CUSTOMER_REQUEST", summary="human")
+    assert handoff.closed
+
+
+def test_vendor_binds_warranty_draft_create_get_and_knowledge_responses():
+    now = "2026-01-01T00:00:00Z"
+    validate = FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"})
+    warranty = FakeResponse({"device_ref": "other", "coverage": "active", "expires_at": None}, url="https://support.vendor.test/v1/warranties?device_ref=d")
+    connector = _vendor_with([validate, warranty])
+    device = connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    with pytest.raises(InvalidConnectorResponse):
+        connector.get_warranty_status(scope=SCOPE_1, device_ref=device.device_ref)
+
+    validate = FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"})
+    bad_draft = FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "SCREEN_DAMAGE", "summary": "bad", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts")
+    connector = _vendor_with([validate, bad_draft])
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    with pytest.raises(InvalidConnectorResponse):
+        connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+
+    get_bad = FakeResponse({"ticket_id": "OTHER", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets?ticket_id=R-1")
+    with pytest.raises(InvalidConnectorResponse):
+        _vendor_with([get_bad]).get_repair_ticket(scope=SCOPE_1, ticket_id="R-1")
+
+    too_many = FakeResponse([
+        {"article_id": "kb-1", "title": "One", "snippet": "one", "score": 0.9},
+        {"article_id": "kb-2", "title": "Two", "snippet": "two", "score": 0.8},
+    ], url="https://support.vendor.test/v1/knowledge?query=x&limit=1")
+    with pytest.raises(InvalidConnectorResponse):
+        _vendor_with([too_many]).search_knowledge(scope=SCOPE_1, query="x", limit=1)
+
+
+def test_vendor_close_failure_never_changes_write_result_or_error():
+    now = "2026-01-01T00:00:00Z"
+    validate = FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}, close_error=RuntimeError("close-private"))
+    draft_response = FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "ok", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts", close_error=RuntimeError("close-private"))
+    create = FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets", close_error=RuntimeError("close-private"))
+    connector = _vendor_with([validate, draft_response, create])
+    device = connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    draft = connector.draft_repair_ticket(scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE")
+    assert connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key").ticket_id == "R-1"
+
+    validate = FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"})
+    draft_response = FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "ok", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts")
+    failed = FakeResponse({}, status=503, url="https://support.vendor.test/v1/repair-tickets", close_error=RuntimeError("close-private"))
+    connector = _vendor_with([validate, draft_response, failed])
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    draft = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+    with pytest.raises(UncertainWrite) as captured:
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert captured.value.__cause__ is None
+
+
+def test_vendor_idempotency_lookup_absent_uses_fixed_post_json_endpoint():
+    response = FakeResponse(
+        {"found": False},
+        url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup",
+    )
+    session = FakeSession([response])
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=session,
+    )
+    assert connector.get_repair_ticket_by_idempotency_key(
+        scope=SCOPE_1, idempotency_key="private-key"
+    ) is None
+    call = session.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "https://support.vendor.test/v1/repair-tickets/idempotency-lookup"
+    assert "private-key" not in call["url"]
+    assert call["json"] == {"idempotency_key": "private-key"}
+    assert response.closed
+
+
+def test_vendor_idempotency_lookup_rejects_ambiguous_false_payload():
+    response = FakeResponse(
+        {"found": False, "ticket": {"private": "must-not-be-used"}},
+        url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup",
+    )
+    connector = _vendor_with([response])
+    with pytest.raises(UncertainWrite) as captured:
+        connector.get_repair_ticket_by_idempotency_key(
+            scope=SCOPE_1, idempotency_key="key"
+        )
+    assert captured.value.__cause__ is None
+    assert response.closed
+
+
+def test_vendor_idempotency_lookup_transport_failure_is_uncertain():
+    response = FakeResponse(
+        {}, status=503,
+        url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup",
+        close_error=RuntimeError("close-private"),
+    )
+    connector = _vendor_with([response])
+    with pytest.raises(UncertainWrite) as captured:
+        connector.get_repair_ticket_by_idempotency_key(
+            scope=SCOPE_1, idempotency_key="key"
+        )
+    assert captured.value.__cause__ is None
+    assert response.closed
 
 
 @pytest.mark.parametrize(
@@ -349,21 +494,20 @@ def test_vendor_maps_or_rejects_unsafe_responses(response, error):
 
 
 def test_vendor_maps_idempotency_conflict_without_exposing_body():
+    now = "2026-01-01T00:00:00Z"
+    validate = FakeResponse({"device_ref": "dev-apl", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"})
+    draft_response = FakeResponse({"draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "summary": "No charge", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts")
     response = FakeResponse({"error": "private customer data"}, status=409, url="https://support.vendor.test/v1/repair-tickets")
     connector = VendorSupportConnector(
         base_url="https://support.vendor.test",
         allowed_host="support.vendor.test",
         token="secret",
-        session=FakeSession([response]),
+        session=FakeSession([validate, draft_response, response]),
     )
-    draft = RepairDraft(
-        device_ref="dev-apl",
-        issue_code="NO_CHARGE",
-        summary="No charge",
-        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    draft = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="dev-apl", issue_code="NO_CHARGE")
     with pytest.raises(IdempotencyConflict) as captured:
-        connector.create_repair_ticket(scope=SCOPE_1, draft=draft, idempotency_key="case-1:create:v1")
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="case-1:create:v1")
     assert "private customer data" not in str(captured.value)
     assert response.closed
 
