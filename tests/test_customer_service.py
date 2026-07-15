@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 
-from customer_service import CustomerService
+from customer_service import CustomerService, DeepSeekSkillPlanner
 from knowledge.models import KnowledgeChunk, RetrievalResult
 from knowledge.service import Citation, KnowledgeService, SearchOutcome
+from skills_runtime.orchestrator import OrchestratedTurn
 
 
 def _outcome(brand="apple"):
@@ -59,6 +60,20 @@ class FakeConversations:
         self.messages.append((session_id, role, content))
 
 
+class FakeOrchestrator:
+    def __init__(self):
+        self.calls = []
+
+    def handle(self, *, message, history):
+        self.calls.append((message, history))
+        return OrchestratedTurn(
+            response="联网结果。[1]",
+            status="ok",
+            citations=(),
+            skill_used={"name": "web_search", "version": "1.0.0", "status": "ok"},
+        )
+
+
 class EmptyRepository:
     def search(self, query, *, top_k, brand=None):
         return []
@@ -88,6 +103,27 @@ def test_iphone_question_is_grounded_and_persisted():
     assert "只依据" in llm.calls[0][0]
     assert conversations.messages[0][1] == "user"
     assert conversations.messages[-1][1] == "assistant"
+
+
+def test_controlled_orchestrator_exposes_skill_metadata_and_persists_response():
+    conversations = FakeConversations()
+    orchestrator = FakeOrchestrator()
+    service = CustomerService(FakeKnowledge(_outcome("apple")), conversations, FakeLlm("unused"), orchestrator=orchestrator)
+
+    result = service.handle("查最新手机参数")
+
+    assert result["skill_used"] == {"name": "web_search", "version": "1.0.0", "status": "ok"}
+    assert result["model_status"] == "ok"
+    assert orchestrator.calls == [("查最新手机参数", ())]
+    assert conversations.messages[-1] == (result["session_id"], "assistant", "联网结果。[1]")
+
+
+def test_skill_planner_accepts_only_exact_json_decisions():
+    planner = DeepSeekSkillPlanner(FakeLlm('{"action":"answer","answer":"你好"}'))
+
+    decision = planner.decide(message="你好", history=(), catalogue=())
+
+    assert decision.action == "answer"
 
 
 def test_legion_question_routes_to_technical_support():

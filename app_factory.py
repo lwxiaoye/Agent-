@@ -10,13 +10,17 @@ from flask import Flask, jsonify, render_template, request
 from werkzeug.exceptions import BadRequest, HTTPException, RequestEntityTooLarge, UnsupportedMediaType
 
 from conversation_repository import ConversationError, SQLiteConversationRepository
-from customer_service import CustomerService, DeepSeekClient
+from customer_service import CustomerService, DeepSeekClient, DeepSeekEvidenceAnswerer, DeepSeekSkillPlanner
 from knowledge.embeddings import BgeEmbeddingService
 from knowledge.repository import ChromaKnowledgeRepository
 from knowledge.service import KnowledgeService
 from knowledge.source_loader import load_chunks
 from knowledge.web_search import TavilyWebSearch
 from settings import Settings
+from skills_runtime.contracts import SkillDefinition, SkillExecution
+from skills_runtime.orchestrator import ControlledSkillOrchestrator
+from skills_runtime.registry import SkillRegistry
+from skills_runtime.skills import knowledge_search, phone_compare, web_search as web_search_skill
 
 
 LOGGER = logging.getLogger(__name__)
@@ -199,4 +203,51 @@ def build_default_app(settings: Settings | None = None, *, rebuild_knowledge: bo
         timeout=settings.http_timeout,
         max_retries=settings.http_max_retries,
     )
-    return create_app(settings, CustomerService(knowledge, conversations, llm), conversations, repository)
+    registry = SkillRegistry()
+    registry.register(
+        SkillDefinition(
+            name="knowledge_search",
+            version="1.0.0",
+            description="搜索本地官方手机知识库",
+            read_only=True,
+            handler=lambda arguments: knowledge_search(arguments, knowledge=knowledge),
+        )
+    )
+    registry.register(
+        SkillDefinition(
+            name="web_search",
+            version="1.0.0",
+            description="联网搜索最新手机资料",
+            read_only=True,
+            handler=lambda arguments: (
+                web_search_skill(arguments, provider=web_search)
+                if web_search is not None
+                else SkillExecution.unavailable("web_search_disabled")
+            ),
+        )
+    )
+    registry.register(
+        SkillDefinition(
+            name="phone_compare",
+            version="1.0.0",
+            description="对比两个手机型号的公开资料",
+            read_only=True,
+            handler=lambda arguments: (
+                phone_compare(arguments, provider=web_search)
+                if web_search is not None
+                else SkillExecution.unavailable("web_search_disabled")
+            ),
+        )
+    )
+    registry.freeze()
+    orchestrator = ControlledSkillOrchestrator(
+        planner=DeepSeekSkillPlanner(llm),
+        answerer=DeepSeekEvidenceAnswerer(llm),
+        registry=registry,
+    )
+    return create_app(
+        settings,
+        CustomerService(knowledge, conversations, llm, orchestrator=orchestrator),
+        conversations,
+        repository,
+    )
