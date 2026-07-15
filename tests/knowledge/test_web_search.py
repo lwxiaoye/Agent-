@@ -62,12 +62,19 @@ def test_search_limits_results_and_accepts_official_subdomains():
     assert all(result.chunk.brand == "lenovo" for result in results)
 
 
-def test_search_failure_and_unknown_brand_return_no_results():
+def test_search_failure_returns_no_results_and_generic_query_is_bounded():
     session = FakeSession(FakeResponse({}, requests.Timeout("slow")))
     search = TavilyWebSearch(api_key="secret", timeout=5, max_results=3, session=session)
 
     assert search.search("iPhone", "apple") == []
-    assert search.search("ambiguous", None) == []
+
+    generic_session = FakeSession(FakeResponse({"results": [
+        {"title": "Phone", "url": "https://phones.example.com/x", "content": "public", "score": 0.7},
+    ]}))
+    generic = TavilyWebSearch(api_key="secret", timeout=5, max_results=3, session=generic_session)
+
+    assert len(generic.search("ambiguous phone", None)) == 1
+    assert "include_domains" not in generic_session.calls[0][1]["json"]
 
 
 def test_malformed_result_does_not_hide_later_valid_result():

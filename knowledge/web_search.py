@@ -21,7 +21,7 @@ BRAND_DOMAINS = {
 }
 
 
-def _is_allowed_https_url(url: str, domains: tuple[str, ...]) -> bool:
+def _is_allowed_https_url(url: str, domains: tuple[str, ...] | None) -> bool:
     if len(url) > 2048 or "\\" in url or any(character.isspace() for character in url):
         return False
     try:
@@ -33,7 +33,9 @@ def _is_allowed_https_url(url: str, domains: tuple[str, ...]) -> bool:
         return False
     if username is not None or password is not None:
         return False
-    return parsed.scheme == "https" and any(
+    if parsed.scheme != "https" or not hostname:
+        return False
+    return domains is None or any(
         hostname == domain or hostname.endswith(f".{domain}") for domain in domains
     )
 
@@ -54,23 +56,23 @@ class TavilyWebSearch:
 
     def search(self, query: str, brand: str | None) -> list[RetrievalResult]:
         domains = BRAND_DOMAINS.get(brand or "")
-        if not domains:
-            return []
         try:
+            request_payload: dict[str, Any] = {
+                "query": query,
+                "search_depth": "basic",
+                "max_results": self.max_results,
+                "include_answer": False,
+                "include_raw_content": False,
+            }
+            if domains:
+                request_payload["include_domains"] = list(domains)
             response = self.session.post(
                 TAVILY_SEARCH_URL,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "query": query,
-                    "search_depth": "basic",
-                    "max_results": self.max_results,
-                    "include_domains": list(domains),
-                    "include_answer": False,
-                    "include_raw_content": False,
-                },
+                json=request_payload,
                 timeout=self.timeout,
             )
             response.raise_for_status()
@@ -103,11 +105,11 @@ class TavilyWebSearch:
             except (TypeError, ValueError):
                 score = 0.5
             digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
-            product = "iphone" if brand == "apple" else "legion"
+            product = "iphone" if brand == "apple" else "legion" if brand == "lenovo" else "phone"
             chunk = KnowledgeChunk(
                 chunk_id=f"web-{digest}",
                 record_id=f"web-{digest}",
-                brand=brand or "",
+                brand=brand or "web",
                 product=product,
                 topic="web_search",
                 title=title,
