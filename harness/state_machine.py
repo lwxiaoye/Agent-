@@ -31,21 +31,21 @@ class CaseStateMachine:
     """Validate case-state changes against an explicit adjacency map."""
 
     _TRANSITIONS: Mapping[CaseState, frozenset[CaseState]] = MappingProxyType({
-        CaseState.NEW: frozenset({CaseState.COLLECTING_CONTEXT}),
-        CaseState.COLLECTING_CONTEXT: frozenset({CaseState.DIAGNOSING}),
+        CaseState.NEW: frozenset({CaseState.COLLECTING_CONTEXT, CaseState.ESCALATED}),
+        CaseState.COLLECTING_CONTEXT: frozenset({CaseState.DIAGNOSING, CaseState.ESCALATED}),
         CaseState.DIAGNOSING: frozenset(
             {CaseState.WARRANTY_LOOKUP, CaseState.ESCALATED}
         ),
-        CaseState.WARRANTY_LOOKUP: frozenset({CaseState.REPAIR_PROPOSED}),
-        CaseState.REPAIR_PROPOSED: frozenset({CaseState.AWAITING_APPROVAL}),
-        CaseState.AWAITING_APPROVAL: frozenset({CaseState.REPAIR_SUBMITTING}),
+        CaseState.WARRANTY_LOOKUP: frozenset({CaseState.REPAIR_PROPOSED, CaseState.ESCALATED}),
+        CaseState.REPAIR_PROPOSED: frozenset({CaseState.AWAITING_APPROVAL, CaseState.ESCALATED}),
+        CaseState.AWAITING_APPROVAL: frozenset({CaseState.REPAIR_SUBMITTING, CaseState.ESCALATED}),
         CaseState.REPAIR_SUBMITTING: frozenset(
-            {CaseState.REPAIR_CREATED, CaseState.FAILED}
+            {CaseState.REPAIR_CREATED, CaseState.FAILED, CaseState.ESCALATED}
         ),
         CaseState.REPAIR_CREATED: frozenset({CaseState.RESOLVED}),
         CaseState.RESOLVED: frozenset(),
         CaseState.ESCALATED: frozenset(),
-        CaseState.FAILED: frozenset(),
+        CaseState.FAILED: frozenset({CaseState.ESCALATED}),
     })
 
     def transition(self, current: CaseState, target: CaseState) -> CaseState:

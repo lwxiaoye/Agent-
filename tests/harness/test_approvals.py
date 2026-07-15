@@ -6,7 +6,7 @@ import pytest
 from connectors.base import RepairDraft
 
 from harness.approvals import ApprovalAlreadyConfirmed, ApprovalInvalid, ApprovalService
-from harness.store import InMemoryCaseStore
+from harness.store import InMemoryCaseStore, freeze_json_object, thaw_json
 
 
 class Clock:
@@ -231,3 +231,32 @@ def test_persistent_history_merges_events_in_global_time_order():
     clock.now+=timedelta(seconds=1); p2=service.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={"n":2})
     clock.now+=timedelta(seconds=1); c1=service.confirm(p1,approver_id="a",tenant_id="t")
     assert [getattr(x,"proposal_id",getattr(x,"confirmation_id",None)) for x in service.list_history(case_id=case.case_id,tenant_id="t")]==[p1.proposal_id,p2.proposal_id,c1.confirmation_id]
+
+
+@pytest.mark.parametrize("offset", [timezone.utc, timezone(timedelta(hours=8))])
+def test_persisted_repair_draft_json_roundtrips_across_service_instances(offset):
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); secret=b"r"*32
+    draft=RepairDraft(draft_ref="D-1",device_ref="DEV-1",issue_code="BATTERY",summary="battery",
+        created_at=datetime(2026,1,1,tzinfo=offset))
+    first=ApprovalService(store=store,secret=secret)
+    proposal=first.propose(case_id=case.case_id,tenant_id="t",case_version=0,
+        tool_name="create_repair_ticket",tool_version="1.0.0",arguments={"draft_ref":"D-1"},approved_draft=draft)
+    second=ApprovalService(store=store,secret=secret)
+    loaded=second.list_history(case_id=case.case_id,tenant_id="t")[0]
+    assert loaded.approved_draft == proposal.approved_draft
+
+
+@pytest.mark.parametrize("mutation", ["bad_datetime", "extra", "wrong_type"])
+def test_persisted_repair_draft_json_rejects_malformed_snapshots(mutation):
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c")
+    service=ApprovalService(store=store,secret=b"m"*32)
+    service.propose(case_id=case.case_id,tenant_id="t",case_version=0,
+        tool_name="create_repair_ticket",tool_version="1.0.0",arguments={"draft_ref":"D-1"},approved_draft=APPROVED_DRAFT)
+    record=store._approvals[case.case_id][0]; details=thaw_json(record.details); draft=details["approved_draft"]
+    if mutation=="bad_datetime": draft["created_at"]="not-a-date"
+    elif mutation=="extra": draft["credential"]="secret"
+    else: draft["issue_code"]=1
+    store._approvals[case.case_id][0]=replace(record,details=freeze_json_object(details))
+    with pytest.raises(ApprovalInvalid) as error:
+        service.list_history(case_id=case.case_id,tenant_id="t")
+    assert error.value.code == "persistence_corrupt" and error.value.__cause__ is None

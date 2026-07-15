@@ -85,3 +85,12 @@ def test_transition_mapping_cannot_be_rewritten_to_skip_approval():
 def test_transition_rejects_non_case_state_inputs(current, target):
     with pytest.raises(InvalidTransition):
         CaseStateMachine().transition(current, target)
+
+
+@pytest.mark.parametrize("source", [
+    CaseState.NEW, CaseState.COLLECTING_CONTEXT, CaseState.DIAGNOSING,
+    CaseState.WARRANTY_LOOKUP, CaseState.REPAIR_PROPOSED,
+    CaseState.AWAITING_APPROVAL, CaseState.REPAIR_SUBMITTING, CaseState.FAILED,
+])
+def test_every_active_state_can_escape_to_human(source):
+    assert CaseStateMachine().transition(source, CaseState.ESCALATED) is CaseState.ESCALATED

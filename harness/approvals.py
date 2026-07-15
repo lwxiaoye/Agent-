@@ -283,7 +283,9 @@ class ApprovalService:
 
     def _proposal_from_record(self, record: Any) -> ApprovalProposal:
         try:
-            d=thaw_json(record.details); draft=None if d["approved_draft"] is None else RepairDraft.model_validate(d["approved_draft"])
+            d=thaw_json(record.details)
+            draft=(None if d["approved_draft"] is None else RepairDraft.model_validate_json(
+                json.dumps(d["approved_draft"],ensure_ascii=False,allow_nan=False,separators=(",",":"))))
             if d["proposal_id"] != record.approval_id: raise ValueError
             created=datetime.fromisoformat(d["created_at"]); expires=datetime.fromisoformat(d["expires_at"])
             args,digest=_arguments(d["arguments"])

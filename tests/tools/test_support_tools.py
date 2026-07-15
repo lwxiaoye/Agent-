@@ -78,7 +78,7 @@ def test_risk_retry_and_allowed_state_contracts():
         assert tool.allowed_states
         assert tool.allowed_states <= frozenset(CaseState)
     assert registry.get("create_repair_ticket").allowed_states == frozenset(
-        {CaseState.REPAIR_SUBMITTING}
+        {CaseState.REPAIR_PROPOSED, CaseState.AWAITING_APPROVAL, CaseState.REPAIR_SUBMITTING}
     )
     assert CaseState.DIAGNOSING in registry.get("request_human_handoff").allowed_states
 

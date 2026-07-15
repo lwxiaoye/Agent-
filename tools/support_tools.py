@@ -100,7 +100,7 @@ def build_support_tool_registry(connector: SupportConnector) -> ToolRegistry:
         ToolDefinition("validate_device", RiskLevel.READ, validate, input_model=ValidateDeviceInput, output_model=DeviceSnapshot, allowed_states={CaseState.COLLECTING_CONTEXT, CaseState.DIAGNOSING}),
         ToolDefinition("get_warranty_status", RiskLevel.READ, warranty, input_model=WarrantyInput, output_model=WarrantySnapshot, allowed_states={CaseState.WARRANTY_LOOKUP}),
         ToolDefinition("draft_repair_ticket", RiskLevel.READ, draft, input_model=DraftRepairInput, output_model=RepairDraft, allowed_states={CaseState.WARRANTY_LOOKUP, CaseState.REPAIR_PROPOSED}),
-        ToolDefinition("create_repair_ticket", RiskLevel.WRITE, create, input_model=CreateRepairInput, output_model=RepairTicket, allowed_states={CaseState.REPAIR_SUBMITTING}),
+        ToolDefinition("create_repair_ticket", RiskLevel.WRITE, create, input_model=CreateRepairInput, output_model=RepairTicket, allowed_states={CaseState.REPAIR_PROPOSED, CaseState.AWAITING_APPROVAL, CaseState.REPAIR_SUBMITTING}),
         ToolDefinition("get_repair_ticket", RiskLevel.READ, get_ticket, input_model=GetRepairInput, output_model=RepairTicket, allowed_states={CaseState.REPAIR_SUBMITTING, CaseState.REPAIR_CREATED}),
         # PASSTHROUGH intentionally allows immediate escape; the harness still audits it.
         ToolDefinition("request_human_handoff", RiskLevel.PASSTHROUGH, handoff, input_model=HandoffInput, output_model=HandoffReceipt, allowed_states={CaseState.NEW, CaseState.COLLECTING_CONTEXT, CaseState.DIAGNOSING, CaseState.WARRANTY_LOOKUP, CaseState.REPAIR_PROPOSED, CaseState.AWAITING_APPROVAL, CaseState.FAILED}),

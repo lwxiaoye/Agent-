@@ -114,7 +114,7 @@ class ToolExecutor:
         if tool.risk is RiskLevel.FORBIDDEN or identity.state not in tool.allowed_states: raise ExecutionRejected("state_forbidden")
         if tool.risk is RiskLevel.WRITE:
             if approval is None or identity.approver_id is None: raise ExecutionRejected("approval_required")
-            try: self.approval_service.assert_valid(approval,case_id=identity.case_id,tenant_id=identity.tenant_id,case_version=identity.case_version,tool_name=tool.name,tool_version=tool.version,arguments=arguments,approved_draft=approval.proposal.approved_draft,approver_id=identity.approver_id)
+            try: self.approval_service.assert_valid(approval,case_id=identity.case_id,tenant_id=identity.tenant_id,case_version=approval.proposal.case_version,tool_name=tool.name,tool_version=tool.version,arguments=arguments,approved_draft=approval.proposal.approved_draft,approver_id=identity.approver_id)
             except ApprovalInvalid: raise ExecutionRejected("approval_invalid") from None
             key=hashlib.sha256((identity.case_id+tool.name+approval.approval_digest).encode()).hexdigest()
         else:
@@ -144,8 +144,9 @@ class ToolExecutor:
             for event in self.store.list_events(identity.case_id,tenant_id=identity.tenant_id):
                 if event.event_type != "case_state_changed": continue
                 payload=thaw_json(event.payload)
-                if type(payload) is not dict or set(payload) != {"from_state","to_state"}: raise TypeError
+                if type(payload) is not dict or set(payload) not in ({"from_state","to_state"},{"from_state","to_state","reason"}): raise TypeError
                 if type(payload["from_state"]) is not str or type(payload["to_state"]) is not str: raise TypeError
+                if "reason" in payload and (type(payload["reason"]) is not str or not payload["reason"] or len(payload["reason"]) > 160): raise TypeError
                 source=CaseState(payload["from_state"]); target=CaseState(payload["to_state"])
                 if source is not derived: raise TypeError
                 derived=machine.transition(derived,target)
