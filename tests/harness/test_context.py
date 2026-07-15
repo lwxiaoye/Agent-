@@ -3,7 +3,14 @@ from collections.abc import Mapping
 from pydantic import ValidationError
 import pytest
 
-from harness.context import ContextAssembler, ContextRejected
+from harness.context import (
+    MAX_CONTEXT_BYTES,
+    AuthorizedContextEnvelope,
+    ContextAssembler,
+    ContextRejected,
+    assert_authorized_context,
+    serialize_authorized_context,
+)
 from harness.envelopes import DecisionKind, EvidenceRef
 from harness.state_machine import CaseState
 
@@ -114,6 +121,60 @@ def test_context_rejects_cyclic_authorized_fields_without_recursing_forever():
 
     with pytest.raises(ContextRejected):
         _assemble(authorized_fields=cycle)
+
+
+def test_only_assembler_can_issue_authorized_contexts():
+    forged = AuthorizedContextEnvelope.model_construct(
+        case_id="case-1",
+        state=CaseState.DIAGNOSING,
+        customer_message="x",
+        allowed_decisions=(DecisionKind.PROPOSE_TOOL,),
+        allowed_tools=("delete_account",),
+        known_fields={},
+        evidence=(EvidenceRef(id="forged", source="user"),),
+    )
+
+    assert not hasattr(forged, "seal_authorization_snapshot")
+    with pytest.raises(ContextRejected):
+        assert_authorized_context(forged)
+
+
+def test_authorized_context_copy_and_low_level_tampering_cannot_be_resealed():
+    context = _assemble(allowed_tools=("lookup",))
+    copied = context.model_copy()
+    object.__setattr__(context, "allowed_tools", ("delete_account",))
+
+    for candidate in (copied, context):
+        assert not hasattr(candidate, "seal_authorization_snapshot")
+        with pytest.raises(ContextRejected):
+            assert_authorized_context(candidate)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"huge_integer": 10**5000},
+        {"deep": {"x": "y" * 9000}},
+    ],
+)
+def test_context_rejects_oversized_scalar_values_as_typed_failure(fields):
+    with pytest.raises(ContextRejected):
+        _assemble(authorized_fields=fields)
+
+
+def test_serialized_authorized_context_has_a_utf8_byte_limit():
+    context = _assemble(customer_message="界" * 2000)
+
+    encoded = serialize_authorized_context(context).encode("utf-8")
+
+    assert len(encoded) <= MAX_CONTEXT_BYTES
+
+
+def test_context_rejects_many_individually_bounded_strings_over_total_limit():
+    fields = {f"field-{index}": "x" * 4000 for index in range(20)}
+
+    with pytest.raises(ContextRejected):
+        _assemble(authorized_fields=fields)
 
 
 def test_context_deduplicates_allowed_values_and_copies_evidence():

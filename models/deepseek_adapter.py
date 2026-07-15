@@ -10,7 +10,13 @@ from typing import Any
 import requests
 from pydantic import ValidationError
 
-from harness.envelopes import ContextEnvelope, DecisionEnvelope, PROTECTED_ARGUMENTS
+from harness.context import (
+    AuthorizedContextEnvelope,
+    ContextRejected,
+    assert_authorized_context,
+    serialize_authorized_context,
+)
+from harness.envelopes import DecisionEnvelope, PROTECTED_ARGUMENTS
 from models.adapter import ModelOutputInvalid, ModelUnavailable
 from settings import Settings
 
@@ -24,6 +30,9 @@ _MAX_REPAIR_OUTPUT = 2000
 _MAX_REDACTION_DEPTH = 24
 _MAX_REDACTION_NODES = 512
 _MAX_REDACTION_STRING = 256
+MAX_OUTER_RESPONSE_BYTES = 128 * 1024
+MAX_MODEL_CONTENT_BYTES = 32 * 1024
+_RESPONSE_CHUNK_BYTES = 16 * 1024
 
 
 class DeepSeekAdapter:
@@ -41,15 +50,18 @@ class DeepSeekAdapter:
         self.timeout = settings.http_timeout
         self.session = session if session is not None else requests.Session()
 
-    def decide(self, context: ContextEnvelope) -> DecisionEnvelope:
-        if not isinstance(context, ContextEnvelope):
-            raise ModelOutputInvalid("model context is invalid")
+    def decide(self, context: AuthorizedContextEnvelope) -> DecisionEnvelope:
+        try:
+            assert_authorized_context(context)
+            context_json = serialize_authorized_context(context)
+        except ContextRejected:
+            raise ModelOutputInvalid("model context is not authorized") from None
         if not self.api_key:
             raise ModelUnavailable("model credentials are not configured")
 
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": context.model_dump_json()},
+            {"role": "user", "content": context_json},
         ]
         content = self._request_content(messages)
         try:
@@ -85,18 +97,67 @@ class DeepSeekAdapter:
                     "Content-Type": "application/json",
                 },
                 timeout=self.timeout,
+                stream=True,
             )
             response.raise_for_status()
+            raw_response = _read_bounded_response(response)
         except (requests.RequestException, TimeoutError):
             raise ModelUnavailable("model transport is unavailable") from None
+        finally:
+            if "response" in locals():
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
         try:
-            content = response.json()["choices"][0]["message"]["content"]
-        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            outer = json.loads(raw_response, parse_constant=_reject_json_constant)
+            content = outer["choices"][0]["message"]["content"]
+        except (
+            AttributeError,
+            json.JSONDecodeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            OverflowError,
+            UnicodeDecodeError,
+        ):
             raise ModelOutputInvalid("model response content is missing") from None
         if not isinstance(content, str):
             raise ModelOutputInvalid("model response content must be text")
+        try:
+            content_size = len(content.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ModelOutputInvalid("model response content is invalid") from None
+        if content_size > MAX_MODEL_CONTENT_BYTES:
+            raise ModelOutputInvalid("model response content exceeds size limit")
         return content
+
+
+def _read_bounded_response(response: Any) -> bytes:
+    declared = response.headers.get("Content-Length")
+    if declared is not None:
+        try:
+            declared_size = int(declared)
+        except (TypeError, ValueError, OverflowError):
+            raise ModelOutputInvalid("model response length is invalid") from None
+        if declared_size < 0 or declared_size > MAX_OUTER_RESPONSE_BYTES:
+            raise ModelOutputInvalid("model response exceeds size limit")
+
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=_RESPONSE_CHUNK_BYTES):
+        if not isinstance(chunk, bytes):
+            raise ModelOutputInvalid("model response stream is invalid")
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_OUTER_RESPONSE_BYTES:
+            raise ModelOutputInvalid("model response exceeds size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _validate_content(content: str) -> DecisionEnvelope:

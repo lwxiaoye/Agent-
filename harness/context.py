@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import math
 import hashlib
 import hmac
 import json
+import math
+import secrets
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
@@ -21,12 +22,24 @@ from harness.envelopes import (
 from harness.state_machine import CaseState
 
 
+MAX_CONTEXT_BYTES = 64 * 1024
+MAX_JSON_DEPTH = 24
+MAX_JSON_NODES = 2048
+MAX_JSON_STRING_BYTES = 8 * 1024
+MAX_JSON_INTEGER_BITS = 4096
+_AUTHORITY_SECRET = secrets.token_bytes(32)
+
+
 class ContextRejected(ValueError):
     """Raised when proposed model context violates its bounded contract."""
 
     def __init__(self, message: str, *, path: str = "$") -> None:
         self.path = path
         super().__init__(f"{message} at {path}")
+
+
+class ProtectedFieldRejected(ContextRejected):
+    """Internal subtype used to preserve stable gateway rejection semantics."""
 
 
 class AuthorizedEvidenceRef(EvidenceRef):
@@ -54,16 +67,6 @@ class AuthorizedContextEnvelope(ContextEnvelope):
     def serialize_known_fields(self, fields: Mapping[str, Any]) -> dict[str, Any]:
         return _deep_thaw(fields)
 
-    def seal_authorization_snapshot(self) -> None:
-        self._authorization_seal = _authorization_fingerprint(self)
-
-    def verify_authorization_snapshot(self) -> None:
-        current = _authorization_fingerprint(self)
-        if not self._authorization_seal or not hmac.compare_digest(
-            self._authorization_seal, current
-        ):
-            raise ContextRejected("authorized context was modified")
-
 
 class ContextAssembler:
     """Build a context only from explicitly authorized JSON fields."""
@@ -78,7 +81,7 @@ class ContextAssembler:
         allowed_tools: Sequence[str],
         authorized_fields: Mapping[str, Any],
         evidence: Sequence[EvidenceRef],
-    ) -> ContextEnvelope:
+    ) -> AuthorizedContextEnvelope:
         normalized_state = _case_state(state)
         fields = _validate_json(authorized_fields, "")
         decisions = _unique_decisions(allowed_decisions)
@@ -101,7 +104,7 @@ class ContextAssembler:
             raise ContextRejected("context envelope is invalid") from exc
 
         object.__setattr__(context, "known_fields", _deep_freeze(fields))
-        context.seal_authorization_snapshot()
+        _issue_authorization(context)
         return context
 
 
@@ -166,68 +169,10 @@ def _copy_evidence(values: Sequence[EvidenceRef]) -> tuple[AuthorizedEvidenceRef
     return tuple(result)
 
 
-def _validate_json(
-    value: Any,
-    path: str,
-    *,
-    depth: int = 0,
-    active: set[int] | None = None,
-    nodes: list[int] | None = None,
-) -> Any:
-    if active is None:
-        active = set()
-    if nodes is None:
-        nodes = [0]
-    nodes[0] += 1
-    if depth > 24 or nodes[0] > 2048:
-        raise ContextRejected("JSON value exceeds complexity limit", path=path)
-
-    if isinstance(value, Mapping):
-        identity = id(value)
-        if identity in active:
-            raise ContextRejected("cyclic JSON value is not allowed", path=path)
-        active.add(identity)
-        try:
-            copied: dict[str, Any] = {}
-            for key, item in value.items():
-                if not isinstance(key, str):
-                    raise ContextRejected("JSON object keys must be strings", path=path)
-                item_path = f"{path}.{key}" if path else key
-                if _is_protected_key(key):
-                    raise ContextRejected("protected field is not allowed", path=item_path)
-                copied[key] = _validate_json(
-                    item,
-                    item_path,
-                    depth=depth + 1,
-                    active=active,
-                    nodes=nodes,
-                )
-            return copied
-        finally:
-            active.remove(identity)
-    if isinstance(value, list):
-        identity = id(value)
-        if identity in active:
-            raise ContextRejected("cyclic JSON value is not allowed", path=path)
-        active.add(identity)
-        try:
-            return [
-                _validate_json(
-                    item,
-                    f"{path}[{index}]",
-                    depth=depth + 1,
-                    active=active,
-                    nodes=nodes,
-                )
-                for index, item in enumerate(value)
-            ]
-        finally:
-            active.remove(identity)
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    raise ContextRejected("value is not strict JSON", path=path)
+def _validate_json(value: Any, path: str) -> Any:
+    return strict_json_snapshot(
+        value, path=path, reject_protected=True, allow_tuples=False
+    )
 
 
 def _is_protected_key(key: str) -> bool:
@@ -269,26 +214,184 @@ def _deep_thaw(value: Any) -> Any:
     return value
 
 
-def _authorization_fingerprint(context: AuthorizedContextEnvelope) -> str:
+def strict_json_snapshot(
+    value: Any,
+    *,
+    path: str = "$",
+    reject_protected: bool = False,
+    allow_tuples: bool = True,
+) -> Any:
+    """Return a bounded strict-JSON copy or raise a non-sensitive typed failure."""
+
+    try:
+        snapshot = _strict_json_value(
+            value,
+            path=path,
+            depth=0,
+            active=set(),
+            nodes=[0],
+            reject_protected=reject_protected,
+            allow_tuples=allow_tuples,
+        )
+        encoded = json.dumps(
+            snapshot,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        if len(encoded) > MAX_CONTEXT_BYTES:
+            raise ContextRejected("JSON value exceeds byte limit", path=path)
+        return snapshot
+    except ContextRejected:
+        raise
+    except Exception:
+        raise ContextRejected("value is not strict JSON", path=path) from None
+
+
+def _strict_json_value(
+    value: Any,
+    *,
+    path: str,
+    depth: int,
+    active: set[int],
+    nodes: list[int],
+    reject_protected: bool,
+    allow_tuples: bool,
+) -> Any:
+    nodes[0] += 1
+    if depth > MAX_JSON_DEPTH or nodes[0] > MAX_JSON_NODES:
+        raise ContextRejected("JSON value exceeds complexity limit", path=path)
+
+    if isinstance(value, Mapping):
+        identity = id(value)
+        if identity in active:
+            raise ContextRejected("cyclic JSON value is not allowed", path=path)
+        active.add(identity)
+        try:
+            copied: dict[str, Any] = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ContextRejected("JSON object keys must be strings", path=path)
+                if len(key.encode("utf-8")) > MAX_JSON_STRING_BYTES:
+                    raise ContextRejected("JSON string exceeds size limit", path=path)
+                item_path = f"{path}.{key}" if path else key
+                if reject_protected and _is_protected_key(key):
+                    raise ProtectedFieldRejected(
+                        "protected field is not allowed", path=item_path
+                    )
+                copied[key] = _strict_json_value(
+                    item,
+                    path=item_path,
+                    depth=depth + 1,
+                    active=active,
+                    nodes=nodes,
+                    reject_protected=reject_protected,
+                    allow_tuples=allow_tuples,
+                )
+            return copied
+        finally:
+            active.remove(identity)
+
+    if isinstance(value, tuple) and not allow_tuples:
+        raise ContextRejected("value is not strict JSON", path=path)
+    if isinstance(value, (list, tuple)):
+        identity = id(value)
+        if identity in active:
+            raise ContextRejected("cyclic JSON value is not allowed", path=path)
+        active.add(identity)
+        try:
+            return [
+                _strict_json_value(
+                    item,
+                    path=f"{path}[{index}]",
+                    depth=depth + 1,
+                    active=active,
+                    nodes=nodes,
+                    reject_protected=reject_protected,
+                    allow_tuples=allow_tuples,
+                )
+                for index, item in enumerate(value)
+            ]
+        finally:
+            active.remove(identity)
+
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > MAX_JSON_STRING_BYTES:
+            raise ContextRejected("JSON string exceeds size limit", path=path)
+        return value
+    if isinstance(value, int):
+        if value.bit_length() > MAX_JSON_INTEGER_BITS:
+            raise ContextRejected("JSON integer exceeds size limit", path=path)
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise ContextRejected("value is not strict JSON", path=path)
+
+
+def _authorization_payload(context: AuthorizedContextEnvelope) -> dict[str, Any]:
     payload = {
+        "case_id": context.case_id,
+        "state": context.state.value,
+        "customer_message": context.customer_message,
         "allowed_decisions": [item.value for item in context.allowed_decisions],
         "allowed_tools": list(context.allowed_tools),
-        "known_fields": _deep_thaw(context.known_fields),
+        "known_fields": context.known_fields,
         "evidence": [
             {
                 "id": item.id,
                 "source": item.source,
                 "summary": item.summary,
-                "metadata": _deep_thaw(item.metadata),
+                "metadata": item.metadata,
             }
             for item in context.evidence
         ],
     }
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return strict_json_snapshot(payload, reject_protected=True)
+
+
+def _canonical_context_bytes(context: AuthorizedContextEnvelope) -> bytes:
+    try:
+        payload = _authorization_payload(context)
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except ContextRejected:
+        raise
+    except Exception:
+        raise ContextRejected("authorized context serialization failed") from None
+    if len(encoded) > MAX_CONTEXT_BYTES:
+        raise ContextRejected("authorized context exceeds byte limit")
+    return encoded
+
+
+def _issue_authorization(context: AuthorizedContextEnvelope) -> None:
+    encoded = _canonical_context_bytes(context)
+    context._authorization_seal = hmac.new(
+        _AUTHORITY_SECRET, encoded, hashlib.sha256
+    ).hexdigest()
+
+
+def assert_authorized_context(context: Any) -> None:
+    """Validate an assembler-issued context without granting new authority."""
+
+    if type(context) is not AuthorizedContextEnvelope:
+        raise ContextRejected("model context is not authorized")
+    encoded = _canonical_context_bytes(context)
+    expected = hmac.new(_AUTHORITY_SECRET, encoded, hashlib.sha256).hexdigest()
+    if not context._authorization_seal or not hmac.compare_digest(
+        context._authorization_seal, expected
+    ):
+        raise ContextRejected("authorized context was modified")
+
+
+def serialize_authorized_context(context: Any) -> str:
+    """Serialize only a valid assembler-issued bounded context."""
+
+    assert_authorized_context(context)
+    return _canonical_context_bytes(context).decode("utf-8")

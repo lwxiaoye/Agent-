@@ -7,7 +7,11 @@ import requests
 from harness.context import ContextAssembler
 from harness.envelopes import ContextEnvelope, DecisionEnvelope, DecisionKind
 from models.adapter import FakeModelAdapter, ModelOutputInvalid, ModelUnavailable
-from models.deepseek_adapter import DeepSeekAdapter
+from models.deepseek_adapter import (
+    MAX_MODEL_CONTENT_BYTES,
+    MAX_OUTER_RESPONSE_BYTES,
+    DeepSeekAdapter,
+)
 
 
 def _decision(**overrides):
@@ -23,12 +27,14 @@ def _decision(**overrides):
 
 
 def _context():
-    return ContextEnvelope(
+    return ContextAssembler().assemble(
         case_id="case-1",
         state="collecting_context",
         customer_message="无法充电",
         allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
         allowed_tools=(),
+        authorized_fields={},
+        evidence=(),
     )
 
 
@@ -59,14 +65,27 @@ def test_fake_adapter_accepts_json_and_envelopes_and_maps_invalid_output():
 
 
 class FakeResponse:
-    def __init__(self, content):
+    def __init__(self, content=None, *, headers=None, chunks=None, raw_body=None):
         self.content = content
+        self.headers = headers or {}
+        self.closed = False
+        if raw_body is None:
+            raw_body = json.dumps(
+                {"choices": [{"message": {"content": content}}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+        self.body = raw_body
+        self.chunks = chunks
 
     def raise_for_status(self):
         return None
 
-    def json(self):
-        return {"choices": [{"message": {"content": self.content}}]}
+    def iter_content(self, chunk_size):
+        del chunk_size
+        yield from self.chunks if self.chunks is not None else (self.body,)
+
+    def close(self):
+        self.closed = True
 
 
 class FakeSession:
@@ -88,8 +107,8 @@ class FalseySession(FakeSession):
 
 
 class BrokenShapeResponse(FakeResponse):
-    def json(self):
-        return {"choices": [{"message": {}}]}
+    def __init__(self):
+        super().__init__(raw_body=b'{"choices":[{"message":{}}]}')
 
 
 class Config:
@@ -110,6 +129,7 @@ def test_deepseek_valid_json_succeeds_once_with_bounded_request():
     url, kwargs = session.calls[0]
     assert url == "https://deepseek.invalid/v1/chat/completions"
     assert kwargs["timeout"] == 17
+    assert kwargs["stream"] is True
     assert kwargs["json"]["model"] == "deepseek-test"
     assert kwargs["json"]["response_format"] == {"type": "json_object"}
     assert "tools" not in kwargs["json"]
@@ -156,7 +176,7 @@ def test_deepseek_does_not_extract_json_from_prose_or_code_fences(content):
         DeepSeekAdapter(settings=Config(), session=session).decide(_context())
 
 
-@pytest.mark.parametrize("response", [BrokenShapeResponse(None), FakeResponse({"bad": "type"})])
+@pytest.mark.parametrize("response", [BrokenShapeResponse(), FakeResponse({"bad": "type"})])
 def test_deepseek_rejects_missing_or_non_string_content(response):
     session = FakeSession(response)
 
@@ -282,3 +302,129 @@ def test_deepseek_uses_injected_session_even_when_it_is_falsey():
 
     assert result.decision is DecisionKind.ASK_CLARIFICATION
     assert len(session.calls) == 1
+
+
+def test_adapters_reject_plain_unsealed_context_before_model_use():
+    plain = ContextEnvelope(
+        case_id="case-1",
+        state="collecting_context",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
+        allowed_tools=(),
+    )
+    fake = FakeModelAdapter([_decision()])
+    session = FakeSession(FakeResponse(json.dumps(_decision())))
+
+    with pytest.raises(ModelOutputInvalid):
+        fake.decide(plain)
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(plain)
+
+    assert len(session.calls) == 0
+
+
+@pytest.mark.parametrize("damage", ["copy", "tools", "evidence", "metadata"])
+def test_deepseek_rejects_unsealed_or_tampered_context_before_network(damage):
+    context = ContextAssembler().assemble(
+        case_id="case-1",
+        state="collecting_context",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
+        allowed_tools=("lookup",),
+        authorized_fields={},
+        evidence=(),
+    )
+    if damage == "copy":
+        context = context.model_copy()
+    elif damage == "tools":
+        object.__setattr__(context, "allowed_tools", ("delete_account",))
+    elif damage == "evidence":
+        object.__setattr__(context, "evidence", (object(),))
+    else:
+        object.__setattr__(context, "known_fields", {"api_key": "secret"})
+    session = FakeSession(FakeResponse(json.dumps(_decision())))
+
+    with pytest.raises(ModelOutputInvalid) as caught:
+        DeepSeekAdapter(settings=Config(), session=session).decide(context)
+
+    assert "secret" not in str(caught.value)
+    assert session.calls == []
+
+
+def test_deepseek_rejects_declared_oversized_response_and_closes_it():
+    response = FakeResponse(
+        json.dumps(_decision()),
+        headers={"Content-Length": str(MAX_OUTER_RESPONSE_BYTES + 1)},
+    )
+    session = FakeSession(response)
+
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(_context())
+
+    assert response.closed
+    assert len(session.calls) == 1
+
+
+def test_deepseek_rejects_chunked_response_over_actual_limit_and_closes_it():
+    response = FakeResponse(chunks=(b"x" * MAX_OUTER_RESPONSE_BYTES, b"x"))
+    session = FakeSession(response)
+
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(_context())
+
+    assert response.closed
+
+
+def test_deepseek_enforces_content_limit_before_json_validation():
+    oversized = FakeResponse("x" * (MAX_MODEL_CONTENT_BYTES + 1))
+    session = FakeSession(oversized)
+
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(_context())
+
+    assert oversized.closed
+    assert len(session.calls) == 1
+
+
+def test_deepseek_rejects_non_utf8_encodable_content_as_typed_failure():
+    response = FakeResponse(
+        raw_body=b'{"choices":[{"message":{"content":"\\ud800"}}]}'
+    )
+    session = FakeSession(response)
+
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(_context())
+
+    assert response.closed
+    assert len(session.calls) == 1
+
+
+def test_deepseek_accepts_exact_content_limit_then_repairs_schema():
+    boundary = FakeResponse("x" * MAX_MODEL_CONTENT_BYTES)
+    repaired = FakeResponse(json.dumps(_decision()))
+    session = FakeSession(boundary, repaired)
+
+    result = DeepSeekAdapter(settings=Config(), session=session).decide(_context())
+
+    assert result.decision is DecisionKind.ASK_CLARIFICATION
+    assert len(session.calls) == 2
+    assert boundary.closed and repaired.closed
+
+
+def test_deepseek_accepts_exact_outer_response_byte_limit():
+    valid = json.dumps(
+        {"choices": [{"message": {"content": json.dumps(_decision())}}]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    body = valid + b" " * (MAX_OUTER_RESPONSE_BYTES - len(valid))
+    response = FakeResponse(
+        raw_body=body,
+        headers={"Content-Length": str(MAX_OUTER_RESPONSE_BYTES)},
+    )
+
+    result = DeepSeekAdapter(
+        settings=Config(), session=FakeSession(response)
+    ).decide(_context())
+
+    assert result.decision is DecisionKind.ASK_CLARIFICATION
+    assert response.closed

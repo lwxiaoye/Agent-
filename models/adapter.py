@@ -10,7 +10,12 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import ValidationError
 
-from harness.envelopes import ContextEnvelope, DecisionEnvelope
+from harness.context import (
+    AuthorizedContextEnvelope,
+    ContextRejected,
+    assert_authorized_context,
+)
+from harness.envelopes import DecisionEnvelope
 
 
 class ModelError(RuntimeError):
@@ -33,7 +38,7 @@ class ModelOutputInvalid(ModelError):
 class ModelAdapter(Protocol):
     """Return one validated decision for a bounded context."""
 
-    def decide(self, context: ContextEnvelope) -> DecisionEnvelope:
+    def decide(self, context: AuthorizedContextEnvelope) -> DecisionEnvelope:
         """Produce a validated decision without executing any tools."""
 
 
@@ -47,8 +52,11 @@ class FakeModelAdapter:
         self._scripted = deque(_copy_script(item) for item in scripted)
         self._lock = Lock()
 
-    def decide(self, context: ContextEnvelope) -> DecisionEnvelope:
-        del context
+    def decide(self, context: AuthorizedContextEnvelope) -> DecisionEnvelope:
+        try:
+            assert_authorized_context(context)
+        except ContextRejected:
+            raise ModelOutputInvalid("model context is not authorized") from None
         with self._lock:
             if not self._scripted:
                 raise ModelUnavailable("scripted model output is exhausted")

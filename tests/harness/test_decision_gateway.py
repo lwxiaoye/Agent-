@@ -4,6 +4,7 @@ import pytest
 
 from harness.decision_gateway import DecisionGateway, DecisionRejected
 from harness.envelopes import ContextEnvelope, DecisionEnvelope, DecisionKind, EvidenceRef
+from harness.context import AuthorizedContextEnvelope, ContextAssembler
 
 
 def _context(**overrides):
@@ -16,10 +17,11 @@ def _context(**overrides):
             DecisionKind.PROPOSE_TOOL,
         ),
         "allowed_tools": ("lookup_warranty",),
+        "authorized_fields": {},
         "evidence": (EvidenceRef(id="ev-1", source="manual"),),
     }
     values.update(overrides)
-    return ContextEnvelope.model_validate(values)
+    return ContextAssembler().assemble(**values)
 
 
 def _decision(**overrides):
@@ -48,19 +50,19 @@ def _assert_code(code, *, context=_DEFAULT, decision=_DEFAULT, remaining=1):
     return caught.value
 
 
-def test_gateway_accepts_decision_and_reports_no_budget_consumption():
+def test_gateway_accepts_decision_and_reports_required_tool_cost_only():
     accepted = DecisionGateway().accept(
         _context(), _decision(), remaining_tool_calls=0
     )
 
     assert accepted.decision.decision is DecisionKind.ASK_CLARIFICATION
-    assert accepted.tool_calls_consumed == 0
-    assert accepted.remaining_tool_calls == 0
+    assert accepted.required_tool_calls == 0
+    assert not hasattr(accepted, "remaining_tool_calls")
     with pytest.raises(FrozenInstanceError):
-        accepted.remaining_tool_calls = 9
+        accepted.required_tool_calls = 9
 
 
-def test_gateway_accepts_allowed_tool_and_consumes_one_budget_unit():
+def test_gateway_accepts_allowed_tool_and_declares_one_required_budget_unit():
     decision = _decision(
         decision="propose_tool",
         tool_name="lookup_warranty",
@@ -71,8 +73,8 @@ def test_gateway_accepts_allowed_tool_and_consumes_one_budget_unit():
         _context(), decision, remaining_tool_calls=2
     )
 
-    assert accepted.tool_calls_consumed == 1
-    assert accepted.remaining_tool_calls == 1
+    assert accepted.required_tool_calls == 1
+    assert not hasattr(accepted, "remaining_tool_calls")
 
 
 def test_gateway_rejects_state_forbidden_decision():
@@ -109,8 +111,23 @@ def test_gateway_rejects_tool_when_budget_exhausted_only():
     )
     _assert_code("budget_exhausted", decision=decision, remaining=0)
 
-    accepted = DecisionGateway().accept(_context(), _decision(), remaining_tool_calls=-9)
-    assert accepted.tool_calls_consumed == 0
+    for invalid in (-9, True, {}, 1.5):
+        _assert_code("invalid_budget", remaining=invalid)
+
+
+def test_concurrent_accepts_only_declare_cost_and_do_not_claim_reservation():
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="lookup_warranty",
+        evidence_ids=["ev-1"],
+    )
+
+    first = DecisionGateway().accept(_context(), decision, remaining_tool_calls=1)
+    second = DecisionGateway().accept(_context(), decision, remaining_tool_calls=1)
+
+    assert first.required_tool_calls == second.required_tool_calls == 1
+    assert not hasattr(first, "authorization_token")
+    assert not hasattr(first, "remaining_tool_calls")
 
 
 def test_gateway_rejects_low_confidence_and_validates_threshold():
@@ -154,6 +171,25 @@ def test_gateway_revalidates_context_constructed_without_pydantic_checks():
     )
 
     _assert_code("invalid_decision", context=damaged)
+
+
+def test_gateway_rejects_forged_authorized_context_with_tool_and_evidence():
+    forged = AuthorizedContextEnvelope.model_construct(
+        case_id="case-1",
+        state="diagnosing",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.PROPOSE_TOOL,),
+        allowed_tools=("delete_account",),
+        known_fields={},
+        evidence=(EvidenceRef(id="forged", source="user"),),
+    )
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="delete_account",
+        evidence_ids=["forged"],
+    )
+
+    _assert_code("invalid_decision", context=forged, decision=decision)
 
 
 def test_failed_context_mutation_cannot_expand_tool_authority():
@@ -299,3 +335,30 @@ def test_gateway_rejects_malformed_context_evidence_and_known_fields():
             evidence=evidence,
         )
         _assert_code("invalid_decision", context=damaged)
+
+
+def test_gateway_maps_huge_integer_to_invalid_decision_without_value_leak():
+    damaged = DecisionEnvelope.model_construct(
+        decision=DecisionKind.ASK_CLARIFICATION,
+        tool_name=None,
+        arguments={"huge": 10**5000},
+        evidence_ids=(),
+        confidence=0.9,
+        user_message="x",
+    )
+
+    error = _assert_code("invalid_decision", decision=damaged)
+    assert "9999" not in str(error)
+
+
+def test_gateway_uses_same_total_json_limit_as_context():
+    damaged = DecisionEnvelope.model_construct(
+        decision=DecisionKind.ASK_CLARIFICATION,
+        tool_name=None,
+        arguments={f"field-{index}": "x" * 4000 for index in range(20)},
+        evidence_ids=(),
+        confidence=0.9,
+        user_message="x",
+    )
+
+    _assert_code("invalid_decision", decision=damaged)
