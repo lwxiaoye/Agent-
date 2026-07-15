@@ -6,11 +6,14 @@ import requests
 
 from harness.context import ContextAssembler
 from harness.envelopes import ContextEnvelope, DecisionEnvelope, DecisionKind
+from models import deepseek_adapter as deepseek_module
 from models.adapter import FakeModelAdapter, ModelOutputInvalid, ModelUnavailable
 from models.deepseek_adapter import (
     MAX_MODEL_CONTENT_BYTES,
+    MAX_MODEL_REQUEST_BYTES,
     MAX_OUTER_RESPONSE_BYTES,
     DeepSeekAdapter,
+    _encode_request_payload,
 )
 
 
@@ -118,6 +121,12 @@ class Config:
     http_timeout = 17
 
 
+def _sent_payload(session, index=0):
+    body = session.calls[index][1]["data"]
+    assert isinstance(body, bytes)
+    return json.loads(body)
+
+
 def test_deepseek_valid_json_succeeds_once_with_bounded_request():
     session = FakeSession(FakeResponse(json.dumps(_decision())))
     adapter = DeepSeekAdapter(settings=Config(), session=session)
@@ -130,9 +139,17 @@ def test_deepseek_valid_json_succeeds_once_with_bounded_request():
     assert url == "https://deepseek.invalid/v1/chat/completions"
     assert kwargs["timeout"] == 17
     assert kwargs["stream"] is True
-    assert kwargs["json"]["model"] == "deepseek-test"
-    assert kwargs["json"]["response_format"] == {"type": "json_object"}
-    assert "tools" not in kwargs["json"]
+    payload = _sent_payload(session)
+    assert payload["model"] == "deepseek-test"
+    assert payload["response_format"] == {"type": "json_object"}
+    assert "tools" not in payload
+    assert b"top-secret" not in kwargs["data"]
+    assert kwargs["headers"]["Content-Type"] == "application/json"
+    prepared = requests.Request(
+        "POST", url, data=kwargs["data"], headers=kwargs["headers"]
+    ).prepare()
+    assert isinstance(prepared.body, bytes)
+    assert len(prepared.body) <= MAX_MODEL_REQUEST_BYTES
 
 
 def test_deepseek_invalid_output_gets_exactly_one_repair_then_succeeds():
@@ -151,7 +168,7 @@ def test_deepseek_invalid_output_gets_exactly_one_repair_then_succeeds():
 
     assert result.confidence == 0.9
     assert len(session.calls) == 2
-    repair_messages = session.calls[1][1]["json"]["messages"]
+    repair_messages = _sent_payload(session, 1)["messages"]
     repair_text = json.dumps(repair_messages, ensure_ascii=False)
     assert "not json" not in repair_text
     assert "<invalid-json-redacted>" in repair_text
@@ -208,7 +225,7 @@ def test_deepseek_repair_redacts_sensitive_invalid_output():
 
     DeepSeekAdapter(settings=Config(), session=session).decide(_context())
 
-    repair_text = json.dumps(session.calls[1][1]["json"]["messages"])
+    repair_text = json.dumps(_sent_payload(session, 1)["messages"])
     assert "leaked-secret" not in repair_text
 
 
@@ -229,7 +246,7 @@ def test_deepseek_valid_but_invalid_schema_repair_is_redacted_and_bounded():
 
     DeepSeekAdapter(settings=Config(), session=session).decide(_context())
 
-    repair_content = session.calls[1][1]["json"]["messages"][1]["content"]
+    repair_content = _sent_payload(session, 1)["messages"][1]["content"]
     assert "schema-secret" not in repair_content
     assert "x" * 2001 not in repair_content
     assert len(repair_content) < 2400
@@ -242,7 +259,7 @@ def test_deepseek_repair_does_not_echo_sensitive_field_names():
 
     DeepSeekAdapter(settings=Config(), session=session).decide(_context())
 
-    repair_content = session.calls[1][1]["json"]["messages"][1]["content"]
+    repair_content = _sent_payload(session, 1)["messages"][1]["content"]
     assert sensitive_key not in repair_content
     assert "<redacted-field>" in repair_content
 
@@ -253,7 +270,7 @@ def test_deepseek_excessively_deep_output_fails_closed_without_echo():
 
     DeepSeekAdapter(settings=Config(), session=session).decide(_context())
 
-    repair_content = session.calls[1][1]["json"]["messages"][1]["content"]
+    repair_content = _sent_payload(session, 1)["messages"][1]["content"]
     assert "deep-secret" not in repair_content
     assert "<truncated>" in repair_content
     assert len(repair_content) < 2400
@@ -272,7 +289,7 @@ def test_deepseek_unparseable_repair_never_echoes_original_content(invalid):
 
     DeepSeekAdapter(settings=Config(), session=session).decide(_context())
 
-    repair_payload = json.dumps(session.calls[1][1]["json"], ensure_ascii=False)
+    repair_payload = json.dumps(_sent_payload(session, 1), ensure_ascii=False)
     assert repair_payload.count("<invalid-json-redacted>") == 1
     assert invalid not in repair_payload
     for secret in ("unterminated-secret", "multiline-secret", "escaped-"):
@@ -428,3 +445,83 @@ def test_deepseek_accepts_exact_outer_response_byte_limit():
 
     assert result.decision is DecisionKind.ASK_CLARIFICATION
     assert response.closed
+
+
+def test_request_encoder_bounds_complete_wrapper_at_exact_byte_limit():
+    payload = {
+        "model": "m",
+        "messages": [{"role": "user", "content": ""}],
+        "response_format": {"type": "json_object"},
+        "stream": False,
+    }
+    base_size = len(_encode_request_payload(payload))
+    payload["messages"][0]["content"] = "x" * (
+        MAX_MODEL_REQUEST_BYTES - base_size
+    )
+
+    encoded = _encode_request_payload(payload)
+
+    assert len(encoded) == MAX_MODEL_REQUEST_BYTES
+    payload["messages"][0]["content"] += "x"
+    with pytest.raises(ModelOutputInvalid):
+        _encode_request_payload(payload)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), "\ud800"])
+def test_request_encoder_maps_json_and_unicode_errors_without_network(bad):
+    payload = {"model": "m", "messages": [{"content": bad}]}
+
+    with pytest.raises(ModelOutputInvalid):
+        _encode_request_payload(payload)
+
+
+def test_unicode_request_uses_real_utf8_bytes_and_stays_bounded():
+    context = ContextAssembler().assemble(
+        case_id="case-1",
+        state="collecting_context",
+        customer_message="界" * 2000,
+        allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
+        allowed_tools=(),
+        authorized_fields={},
+        evidence=(),
+    )
+    session = FakeSession(FakeResponse(json.dumps(_decision())))
+
+    DeepSeekAdapter(settings=Config(), session=session).decide(context)
+
+    body = session.calls[0][1]["data"]
+    assert len(body) <= MAX_MODEL_REQUEST_BYTES
+    assert b"\\u754c" not in body
+    assert json.loads(body)["messages"][1]["content"]
+
+
+def test_wrapper_overhead_rejects_near_limit_context_before_network():
+    context = ContextAssembler().assemble(
+        case_id="case-1",
+        state="collecting_context",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
+        allowed_tools=(),
+        authorized_fields={f"field-{index}": "x" * 8110 for index in range(8)},
+        evidence=(),
+    )
+    session = FakeSession(FakeResponse(json.dumps(_decision())))
+
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(context)
+
+    assert session.calls == []
+
+
+def test_oversized_repair_body_is_rejected_before_second_network_call(monkeypatch):
+    monkeypatch.setattr(
+        deepseek_module,
+        "_repair_message",
+        lambda _content, _error: "x" * MAX_MODEL_REQUEST_BYTES,
+    )
+    session = FakeSession(FakeResponse("not json"))
+
+    with pytest.raises(ModelOutputInvalid):
+        DeepSeekAdapter(settings=Config(), session=session).decide(_context())
+
+    assert len(session.calls) == 1

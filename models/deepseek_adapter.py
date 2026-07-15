@@ -32,6 +32,7 @@ _MAX_REDACTION_NODES = 512
 _MAX_REDACTION_STRING = 256
 MAX_OUTER_RESPONSE_BYTES = 128 * 1024
 MAX_MODEL_CONTENT_BYTES = 32 * 1024
+MAX_MODEL_REQUEST_BYTES = 64 * 1024
 _RESPONSE_CHUNK_BYTES = 16 * 1024
 
 
@@ -88,10 +89,11 @@ class DeepSeekAdapter:
             "stream": False,
             "thinking": {"type": "disabled"},
         }
+        encoded_payload = _encode_request_payload(payload)
         try:
             response = self.session.post(
                 f"{self.base_url}/chat/completions",
-                json=payload,
+                data=encoded_payload,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
@@ -134,6 +136,23 @@ class DeepSeekAdapter:
         if content_size > MAX_MODEL_CONTENT_BYTES:
             raise ModelOutputInvalid("model response content exceeds size limit")
         return content
+
+
+def _encode_request_payload(payload: Any) -> bytes:
+    """Encode and bound the exact HTTP request body before any network call."""
+
+    try:
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeEncodeError):
+        raise ModelOutputInvalid("model request payload is invalid") from None
+    if len(encoded) > MAX_MODEL_REQUEST_BYTES:
+        raise ModelOutputInvalid("model request payload exceeds size limit")
+    return encoded
 
 
 def _read_bounded_response(response: Any) -> bytes:
