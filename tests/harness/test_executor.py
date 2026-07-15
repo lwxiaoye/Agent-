@@ -36,7 +36,7 @@ def setup(connector=None):
         case=store.append_event(case.case_id,expected_version=case.version,event_type="case_state_changed",payload={"from_state":state.value,"to_state":target.value}); state=target
     identity=ExecutionIdentity(case_id=case.case_id,case_version=case.version,state=CaseState.REPAIR_SUBMITTING,tenant_id="t",customer_ref="cust",actor_id="agent",approver_id="approver")
     approved_draft=connector.draft_repair_ticket(scope=SupportScope(tenant_id="t",customer_ref="cust"),device_ref="DEV",issue_code="BATTERY")
-    approvals=ApprovalService(); p=approvals.propose(case_id=case.case_id,case_version=case.version,tool_name="create_repair_ticket",tool_version="1.0.0",arguments={"draft_ref":"D-1"},approved_draft=approved_draft); confirmation=approvals.confirm(p,approver_id="approver")
+    approvals=ApprovalService(); p=approvals.propose(case_id=case.case_id,tenant_id="t",case_version=case.version,tool_name="create_repair_ticket",tool_version="1.0.0",arguments={"draft_ref":"D-1"},approved_draft=approved_draft); confirmation=approvals.confirm(p,approver_id="approver",tenant_id="t")
     executor=ToolExecutor(registry=build_support_tool_registry(connector),store=store,approval_service=approvals,connector=connector)
     return connector, executor, identity, confirmation
 
@@ -159,8 +159,8 @@ def test_executor_uses_the_exact_approved_tool_version_not_latest():
     registry=ToolRegistry()
     for version in ("1.0.0","2.0.0"):
         registry.register(ToolDefinition("create_repair_ticket",RiskLevel.WRITE,handler(version),version=version,input_model=CreateRepairInput,output_model=RepairTicket,allowed_states={CaseState.REPAIR_SUBMITTING}))
-    approvals=ApprovalService(); proposal=approvals.propose(case_id=case.case_id,case_version=case.version,tool_name="create_repair_ticket",tool_version="1.0.0",arguments={"draft_ref":"D-1"},approved_draft=connector.draft)
-    confirmation=approvals.confirm(proposal,approver_id="approver")
+    approvals=ApprovalService(); proposal=approvals.propose(case_id=case.case_id,tenant_id="t",case_version=case.version,tool_name="create_repair_ticket",tool_version="1.0.0",arguments={"draft_ref":"D-1"},approved_draft=connector.draft)
+    confirmation=approvals.confirm(proposal,approver_id="approver",tenant_id="t")
     identity=ExecutionIdentity(case.case_id,case.version,CaseState.REPAIR_SUBMITTING,"t","cust","agent","approver")
     outcome=ToolExecutor(registry=registry,store=store,approval_service=approvals,connector=connector).execute(decision(),identity=identity,approval=confirmation)
     assert outcome.status is ExecutionStatus.SUCCEEDED and calls == ["1.0.0"]
@@ -195,6 +195,13 @@ def test_pending_lookup_none_preserves_pending_for_original_worker():
     connector.get_repair_ticket_by_idempotency_key=Mock(return_value=None)
     outcome=executor.execute(decision(),identity=identity,approval=confirmation)
     assert outcome.code=="remote_result_not_observed" and executor.store.get_tool_run(identity.case_id,run.tool_run_id).status=="pending" and connector.calls==0
+
+def test_pending_found_but_unverified_preserves_pending():
+    connector,executor,identity,confirmation=setup(); key=__import__("hashlib").sha256((identity.case_id+"create_repair_ticket"+confirmation.approval_digest).encode()).hexdigest()
+    run=executor.store.create_tool_run(identity.case_id,expected_version=identity.case_version,tool_name="create_repair_ticket",arguments={"draft_ref":"D-1"},idempotency_key=key,tenant_id="t")
+    connector.get_repair_ticket_by_idempotency_key=Mock(return_value=connector.ticket); connector.get_repair_ticket=Mock(side_effect=ConnectorTimeout())
+    outcome=executor.execute(decision(),identity=identity,approval=confirmation)
+    assert outcome.code=="remote_result_unverified" and executor.store.get_tool_run(identity.case_id,run.tool_run_id).status=="pending" and connector.calls==0
 
 @pytest.mark.parametrize("mutation",["extra","status_mismatch","tool_version"])
 def test_corrupt_terminal_schema_fails_safe_without_handler(mutation):

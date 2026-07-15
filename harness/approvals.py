@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from connectors.base import RepairDraft
 from harness.context import strict_json_snapshot
-from harness.store import CaseStore, FrozenJsonMapping, RecordConflict, freeze_json_object, thaw_json
+from harness.store import CaseStore, FrozenJsonMapping, RecordConflict, TenantMismatch, freeze_json_object, thaw_json
 
 MAX_APPROVAL_TTL = timedelta(hours=24)
 _DEFAULT_SECRET = secrets.token_bytes(32)
@@ -33,6 +33,7 @@ class ApprovalAlreadyConfirmed(ApprovalInvalid):
 class ApprovalProposal:
     proposal_id: str
     case_id: str
+    tenant_id: str
     case_version: int
     tool_name: str
     tool_version: str
@@ -129,9 +130,11 @@ class ApprovalService:
     def list_history(self, *, case_id: str | None = None, tenant_id: str | None = None) -> tuple[ApprovalProposal | ApprovalConfirmation, ...]:
         """Return an immutable snapshot of all successfully issued events."""
         if self._store is not None:
-            if type(case_id) is not str: raise ApprovalInvalid("invalid_identity")
+            if type(case_id) is not str or type(tenant_id) is not str: raise ApprovalInvalid("invalid_identity")
             events=[]
-            for record in self._store.list_approvals(case_id,tenant_id=tenant_id):
+            try: records=self._store.list_approvals(case_id,tenant_id=tenant_id)
+            except Exception: raise ApprovalInvalid("tenant_mismatch") from None
+            for record in records:
                 proposal=self._proposal_from_record(record); events.append(proposal)
                 for confirmation in self._store.list_approval_confirmations(case_id,tenant_id=tenant_id):
                     if confirmation.proposal_id != record.approval_id: continue
@@ -144,10 +147,10 @@ class ApprovalService:
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
         return hmac.new(self._secret, raw, hashlib.sha256).hexdigest()
 
-    def propose(self, *, case_id: str, case_version: int, tool_name: str, tool_version: str,
+    def propose(self, *, case_id: str, tenant_id: str, case_version: int, tool_name: str, tool_version: str,
                 arguments: Mapping[str, Any], approved_draft: RepairDraft | None = None,
                 ttl: timedelta = timedelta(minutes=15)) -> ApprovalProposal:
-        case_id = _required_text(case_id); tool_name = _required_text(tool_name); tool_version=_required_text(tool_version)
+        case_id = _required_text(case_id); tenant_id=_required_text(tenant_id); tool_name = _required_text(tool_name); tool_version=_required_text(tool_version)
         case_version=_version(case_version)
         if type(ttl) is not timedelta or not timedelta(0) < ttl <= MAX_APPROVAL_TTL: raise ApprovalInvalid("invalid_ttl")
         now = _utc(self._clock())
@@ -159,26 +162,28 @@ class ApprovalService:
             if draft is None or thaw_json(frozen).get("draft_ref") != draft.draft_ref: raise ApprovalInvalid("invalid_draft")
         elif draft is not None: raise ApprovalInvalid("unexpected_draft")
         proposal_id = str(uuid4())
-        payload = {"proposal_id":proposal_id,"case_id":case_id,"case_version":case_version,"tool_name":tool_name,"tool_version":tool_version,"argument_digest":argument_digest,"arguments":thaw_json(frozen),"approved_draft_digest":draft_digest,"created_at":now.isoformat(),"expires_at":expires.isoformat()}
+        payload = {"proposal_id":proposal_id,"case_id":case_id,"tenant_id":tenant_id,"case_version":case_version,"tool_name":tool_name,"tool_version":tool_version,"argument_digest":argument_digest,"arguments":thaw_json(frozen),"approved_draft_digest":draft_digest,"created_at":now.isoformat(),"expires_at":expires.isoformat()}
         digest=self._sign(payload)
         if self._store is not None:
             details={**payload,"proposal_digest":digest,"approved_draft":None if draft is None else draft.model_dump(mode="json")}
-            try: record=self._store.create_approval(case_id,expected_version=case_version,details=details,approval_id=proposal_id)
+            try: record=self._store.create_approval(case_id,expected_version=case_version,details=details,approval_id=proposal_id,tenant_id=tenant_id)
+            except TenantMismatch: raise ApprovalInvalid("tenant_mismatch") from None
             except Exception: raise ApprovalInvalid("persistence_failed") from None
             proposal_id=record.approval_id
-        proposal = ApprovalProposal(proposal_id,case_id,case_version,tool_name,tool_version,argument_digest,frozen,draft,draft_digest,now,expires,digest)
+        proposal = ApprovalProposal(proposal_id,case_id,tenant_id,case_version,tool_name,tool_version,argument_digest,frozen,draft,draft_digest,now,expires,digest)
         if self._store is None:
             with self._lock:
                 self._proposals[proposal_id]=proposal; self._history.append(proposal)
         return proposal
 
-    def confirm(self, proposal: ApprovalProposal, *, approver_id: str) -> ApprovalConfirmation:
-        approver_id = _required_text(approver_id)
+    def confirm(self, proposal: ApprovalProposal, *, approver_id: str, tenant_id: str) -> ApprovalConfirmation:
+        approver_id = _required_text(approver_id); tenant_id=_required_text(tenant_id)
         with self._lock:
             if type(proposal) is not ApprovalProposal or type(proposal.proposal_id) is not str: raise ApprovalInvalid("not_issued")
+            if type(proposal.tenant_id) is not str or not hmac.compare_digest(proposal.tenant_id,tenant_id): raise ApprovalInvalid("tenant_mismatch")
             if self._store is not None:
                 try:
-                    record=self._store.get_approval(proposal.case_id,proposal.proposal_id)
+                    record=self._store.get_approval(proposal.case_id,proposal.proposal_id,tenant_id=proposal.tenant_id)
                     issued=self._proposal_from_record(record)
                 except Exception: raise ApprovalInvalid("not_issued") from None
                 if not hmac.compare_digest(issued.proposal_digest,proposal.proposal_digest): raise ApprovalInvalid("not_issued")
@@ -197,8 +202,8 @@ class ApprovalService:
             if self._store is not None:
                 decision={"confirmation_id":confirmation_id,"approver_id":approver_id,"confirmed_at":now.isoformat(),"approval_digest":digest}
                 try:
-                    current=self._store.get_case(proposal.case_id)
-                    self._store.append_approval_confirmation(proposal.case_id,proposal.proposal_id,expected_version=current.version,details=decision,confirmation_id=confirmation_id)
+                    current=self._store.get_case(proposal.case_id,tenant_id=proposal.tenant_id)
+                    self._store.append_approval_confirmation(proposal.case_id,proposal.proposal_id,expected_version=current.version,details=decision,confirmation_id=confirmation_id,tenant_id=proposal.tenant_id)
                 except RecordConflict: raise ApprovalAlreadyConfirmed() from None
                 except Exception: raise ApprovalInvalid("persistence_failed") from None
             if self._store is None:
@@ -207,12 +212,12 @@ class ApprovalService:
 
     def _valid_proposal(self, p: ApprovalProposal) -> bool:
         try:
-            if (type(p) is not ApprovalProposal or type(p.proposal_id) is not str or type(p.case_id) is not str
+            if (type(p) is not ApprovalProposal or type(p.proposal_id) is not str or type(p.case_id) is not str or type(p.tenant_id) is not str
                     or type(p.case_version) is not int or type(p.tool_name) is not str or type(p.tool_version) is not str): return False
             created_at,expires_at=_proposal_times(p.created_at,p.expires_at)
             _, digest = _arguments(thaw_json(p.arguments))
             _,draft_digest=_draft(p.approved_draft)
-            payload={"proposal_id":p.proposal_id,"case_id":p.case_id,"case_version":p.case_version,"tool_name":p.tool_name,"tool_version":p.tool_version,"argument_digest":p.argument_digest,"arguments":thaw_json(p.arguments),"approved_draft_digest":p.approved_draft_digest,"created_at":created_at.isoformat(),"expires_at":expires_at.isoformat()}
+            payload={"proposal_id":p.proposal_id,"case_id":p.case_id,"tenant_id":p.tenant_id,"case_version":p.case_version,"tool_name":p.tool_name,"tool_version":p.tool_version,"argument_digest":p.argument_digest,"arguments":thaw_json(p.arguments),"approved_draft_digest":p.approved_draft_digest,"created_at":created_at.isoformat(),"expires_at":expires_at.isoformat()}
             valid_draft_digest = (p.approved_draft_digest is None and draft_digest is None) or (
                 type(p.approved_draft_digest) is str and type(draft_digest) is str
                 and hmac.compare_digest(draft_digest,p.approved_draft_digest))
@@ -222,16 +227,16 @@ class ApprovalService:
                     and hmac.compare_digest(self._sign(payload),p.proposal_digest))
         except Exception: return False
 
-    def assert_valid(self, confirmation: ApprovalConfirmation, *, case_id: str, case_version: int,
+    def assert_valid(self, confirmation: ApprovalConfirmation, *, case_id: str, tenant_id: str, case_version: int,
                      tool_name: str, tool_version: str, arguments: Mapping[str, Any],
                      approved_draft: RepairDraft | None, approver_id: str) -> None:
-        case_id=_required_text(case_id); case_version=_version(case_version); tool_name=_required_text(tool_name)
+        case_id=_required_text(case_id); tenant_id=_required_text(tenant_id); case_version=_version(case_version); tool_name=_required_text(tool_name)
         tool_version=_required_text(tool_version); approver_id=_required_text(approver_id)
         _, supplied_draft_digest=_draft(approved_draft)
         with self._lock:
             if type(confirmation) is not ApprovalConfirmation or type(confirmation.confirmation_id) is not str: raise ApprovalInvalid("not_issued")
             if self._store is not None:
-                try: issued=self.load_confirmation(case_id=case_id,confirmation_id=confirmation.confirmation_id)
+                try: issued=self.load_confirmation(case_id=case_id,confirmation_id=confirmation.confirmation_id,tenant_id=tenant_id)
                 except ApprovalInvalid: raise
                 if not hmac.compare_digest(issued.approval_digest,confirmation.approval_digest): raise ApprovalInvalid("not_issued")
                 confirmation=issued
@@ -251,7 +256,7 @@ class ApprovalService:
             if now < p.created_at or now < confirmation.confirmed_at: raise ApprovalInvalid("clock_invalid")
             if now >= p.expires_at: raise ApprovalInvalid("expired")
             _, digest=_arguments(arguments)
-            if (not hmac.compare_digest(case_id,p.case_id) or case_version != p.case_version
+            if (not hmac.compare_digest(case_id,p.case_id) or not hmac.compare_digest(tenant_id,p.tenant_id) or case_version != p.case_version
                     or not hmac.compare_digest(tool_name,p.tool_name) or not hmac.compare_digest(tool_version,p.tool_version)
                     or not hmac.compare_digest(digest,p.argument_digest) or supplied_draft_digest != p.approved_draft_digest
                     or not hmac.compare_digest(approver_id,confirmation.approver_id)):
@@ -265,13 +270,15 @@ class ApprovalService:
             if d["proposal_id"] != record.approval_id: raise ValueError
             created=datetime.fromisoformat(d["created_at"]); expires=datetime.fromisoformat(d["expires_at"])
             args,digest=_arguments(d["arguments"])
-            proposal=ApprovalProposal(record.approval_id,record.case_id,d["case_version"],d["tool_name"],d["tool_version"],digest,args,draft,d["approved_draft_digest"],created,expires,d["proposal_digest"])
+            if d["tenant_id"] != record.tenant_id: raise ValueError
+            proposal=ApprovalProposal(record.approval_id,record.case_id,record.tenant_id,d["case_version"],d["tool_name"],d["tool_version"],digest,args,draft,d["approved_draft_digest"],created,expires,d["proposal_digest"])
             if not self._valid_proposal(proposal): raise ValueError
             return proposal
         except Exception: raise ApprovalInvalid("persistence_corrupt") from None
 
-    def load_confirmation(self, *, case_id: str, confirmation_id: str, tenant_id: str | None = None) -> ApprovalConfirmation:
+    def load_confirmation(self, *, case_id: str, confirmation_id: str, tenant_id: str) -> ApprovalConfirmation:
         if self._store is None: raise ApprovalInvalid("persistence_required")
+        tenant_id=_required_text(tenant_id)
         try:
             confirmation=self._store.get_approval_confirmation(case_id,confirmation_id,tenant_id=tenant_id)
             decision=thaw_json(confirmation.details)
@@ -282,5 +289,5 @@ class ApprovalService:
                 result=ApprovalConfirmation(confirmation_id,proposal,decision["approver_id"],confirmed,decision["approval_digest"])
                 return result
         except ApprovalInvalid: raise
-        except Exception: raise ApprovalInvalid("persistence_corrupt") from None
+        except Exception: raise ApprovalInvalid("tenant_mismatch") from None
         raise ApprovalInvalid("not_issued")

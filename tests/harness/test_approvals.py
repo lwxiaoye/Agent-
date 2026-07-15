@@ -16,43 +16,43 @@ class Clock:
 APPROVED_DRAFT = RepairDraft(draft_ref="D-1",device_ref="DEV-1",issue_code="BATTERY",summary="battery",created_at=datetime(2026,1,1,tzinfo=timezone.utc))
 
 def propose(service, **overrides):
-    values=dict(case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={})
+    values=dict(case_id="c",tenant_id="t",case_version=1,tool_name="write",tool_version="1.0.0",arguments={})
     values.update(overrides); return service.propose(**values)
 
 
 def test_approval_is_bound_to_case_version_tool_and_arguments():
     clock = Clock(); service = ApprovalService(clock=clock)
-    proposal = service.propose(case_id="c", case_version=3, tool_name="create_repair_ticket", tool_version="1.0.0", arguments={"draft_ref": "D-1"}, approved_draft=APPROVED_DRAFT)
-    confirmation = service.confirm(proposal, approver_id="agent-1")
-    service.assert_valid(confirmation, case_id="c", case_version=3, tool_name="create_repair_ticket", tool_version="1.0.0", arguments={"draft_ref": "D-1"}, approved_draft=APPROVED_DRAFT, approver_id="agent-1")
+    proposal = service.propose(case_id="c",tenant_id="t", case_version=3, tool_name="create_repair_ticket", tool_version="1.0.0", arguments={"draft_ref": "D-1"}, approved_draft=APPROVED_DRAFT)
+    confirmation = service.confirm(proposal, approver_id="agent-1",tenant_id="t")
+    service.assert_valid(confirmation, case_id="c",tenant_id="t", case_version=3, tool_name="create_repair_ticket", tool_version="1.0.0", arguments={"draft_ref": "D-1"}, approved_draft=APPROVED_DRAFT, approver_id="agent-1")
     with pytest.raises(ApprovalInvalid) as error:
-        service.assert_valid(confirmation, case_id="c", case_version=4, tool_name="create_repair_ticket", tool_version="1.0.0", arguments={"draft_ref": "D-1"}, approved_draft=APPROVED_DRAFT, approver_id="agent-1")
+        service.assert_valid(confirmation, case_id="c",tenant_id="t", case_version=4, tool_name="create_repair_ticket", tool_version="1.0.0", arguments={"draft_ref": "D-1"}, approved_draft=APPROVED_DRAFT, approver_id="agent-1")
     assert error.value.code == "binding_mismatch"
 
 
 def test_expiry_boundary_and_clock_rollback_fail_closed():
     clock = Clock(); service = ApprovalService(clock=clock)
     p = propose(service,ttl=timedelta(seconds=1))
-    c = service.confirm(p, approver_id="a")
+    c = service.confirm(p, approver_id="a",tenant_id="t")
     clock.now = p.expires_at
-    with pytest.raises(ApprovalInvalid, match="expired"): service.assert_valid(c, case_id="c", case_version=1, tool_name="write",tool_version="1.0.0", arguments={},approved_draft=None, approver_id="a")
+    with pytest.raises(ApprovalInvalid, match="expired"): service.assert_valid(c, case_id="c",tenant_id="t", case_version=1, tool_name="write",tool_version="1.0.0", arguments={},approved_draft=None, approver_id="a")
     clock.now = p.created_at - timedelta(microseconds=1)
-    with pytest.raises(ApprovalInvalid) as e: service.assert_valid(c, case_id="c", case_version=1, tool_name="write",tool_version="1.0.0", arguments={},approved_draft=None, approver_id="a")
+    with pytest.raises(ApprovalInvalid) as e: service.assert_valid(c, case_id="c",tenant_id="t", case_version=1, tool_name="write",tool_version="1.0.0", arguments={},approved_draft=None, approver_id="a")
     assert e.value.code == "clock_invalid"
 
 
 def test_forgery_other_service_and_double_confirmation_are_rejected():
     service = ApprovalService(); other = ApprovalService()
     p = propose(service,arguments={"x":1})
-    c = service.confirm(p, approver_id="a")
-    with pytest.raises(ApprovalAlreadyConfirmed): service.confirm(p, approver_id="a")
-    with pytest.raises(ApprovalInvalid): other.assert_valid(c, case_id="c", case_version=1, tool_name="write",tool_version="1.0.0", arguments={"x": 1},approved_draft=None, approver_id="a")
+    c = service.confirm(p, approver_id="a",tenant_id="t")
+    with pytest.raises(ApprovalAlreadyConfirmed): service.confirm(p, approver_id="a",tenant_id="t")
+    with pytest.raises(ApprovalInvalid): other.assert_valid(c, case_id="c",tenant_id="t", case_version=1, tool_name="write",tool_version="1.0.0", arguments={"x": 1},approved_draft=None, approver_id="a")
 
 
 def test_concurrent_confirmation_has_one_winner():
     s = ApprovalService(); p = propose(s)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(s.confirm, p, approver_id="a") for _ in range(8)]
+        futures = [pool.submit(s.confirm, p, approver_id="a",tenant_id="t") for _ in range(8)]
     assert sum(f.exception() is None for f in futures) == 1
     assert sum(isinstance(f.exception(), ApprovalAlreadyConfirmed) for f in futures) == 7
 
@@ -65,12 +65,12 @@ def test_protected_and_non_json_arguments_are_rejected_without_leaking_values():
 
 def test_copies_and_object_setattr_tampering_are_rejected():
     s=ApprovalService(); p=propose(s,tool_name="w",arguments={"x":1})
-    with pytest.raises(ApprovalInvalid): s.confirm(replace(p),approver_id="a")
-    c=s.confirm(p,approver_id="a")
+    with pytest.raises(ApprovalInvalid): s.confirm(replace(p),approver_id="a",tenant_id="t")
+    c=s.confirm(p,approver_id="a",tenant_id="t")
     copied=replace(c)
-    with pytest.raises(ApprovalInvalid): s.assert_valid(copied,case_id="c",case_version=1,tool_name="w",tool_version="1.0.0",arguments={"x":1},approved_draft=None,approver_id="a")
+    with pytest.raises(ApprovalInvalid): s.assert_valid(copied,case_id="c",tenant_id="t",case_version=1,tool_name="w",tool_version="1.0.0",arguments={"x":1},approved_draft=None,approver_id="a")
     object.__setattr__(c,"approver_id","attacker")
-    with pytest.raises(ApprovalInvalid) as error: s.assert_valid(c,case_id="c",case_version=1,tool_name="w",tool_version="1.0.0",arguments={"x":1},approved_draft=None,approver_id="attacker")
+    with pytest.raises(ApprovalInvalid) as error: s.assert_valid(c,case_id="c",tenant_id="t",case_version=1,tool_name="w",tool_version="1.0.0",arguments={"x":1},approved_draft=None,approver_id="attacker")
     assert error.value.code == "forged"
 
 class EvilStr(str):
@@ -81,7 +81,7 @@ def test_identity_primitives_reject_string_subclasses_without_equality(field):
     s=ApprovalService()
     if field == "approver_id":
         p=propose(s)
-        with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id=EvilStr("a"))
+        with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id=EvilStr("a"),tenant_id="t")
     else:
         values={field:EvilStr("c" if field=="case_id" else "write" if field=="tool_name" else "1.0.0")}
         with pytest.raises(ApprovalInvalid): propose(s,**values)
@@ -90,10 +90,10 @@ def test_bool_case_version_and_other_tool_version_or_draft_are_rejected():
     s=ApprovalService()
     with pytest.raises(ApprovalInvalid): propose(s,case_version=True)
     p=propose(s,tool_name="create_repair_ticket",arguments={"draft_ref":"D-1"},approved_draft=APPROVED_DRAFT)
-    c=s.confirm(p,approver_id="a")
+    c=s.confirm(p,approver_id="a",tenant_id="t")
     other=APPROVED_DRAFT.model_copy(update={"device_ref":"DEV-2"})
     for version,draft in [("2.0.0",APPROVED_DRAFT),("1.0.0",other)]:
-        with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="create_repair_ticket",tool_version=version,arguments={"draft_ref":"D-1"},approved_draft=draft,approver_id="a")
+        with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",tenant_id="t",case_version=1,tool_name="create_repair_ticket",tool_version=version,arguments={"draft_ref":"D-1"},approved_draft=draft,approver_id="a")
 
 class TimeSpoof:
     def __init__(self): self.called=False
@@ -104,12 +104,12 @@ class TimeSpoof:
 @pytest.mark.parametrize("field",["created_at","expires_at"])
 def test_proposal_time_object_spoof_is_rejected_before_method_or_comparison(field):
     s=ApprovalService(); p=propose(s); spoof=TimeSpoof(); object.__setattr__(p,field,spoof)
-    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a")
+    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a",tenant_id="t")
     assert spoof.called is False
 
 def test_confirmation_time_object_spoof_is_rejected_before_isoformat():
-    s=ApprovalService(); p=propose(s); c=s.confirm(p,approver_id="a"); spoof=TimeSpoof(); object.__setattr__(c,"confirmed_at",spoof)
-    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    s=ApprovalService(); p=propose(s); c=s.confirm(p,approver_id="a",tenant_id="t"); spoof=TimeSpoof(); object.__setattr__(c,"confirmed_at",spoof)
+    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",tenant_id="t",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
     assert spoof.called is False
 
 @pytest.mark.parametrize("bad_now",[
@@ -133,13 +133,13 @@ def test_constructor_ttl_must_be_positive_and_bounded(delta):
 def test_mutated_proposal_time_order_and_ttl_are_rejected(created_delta,expiry_delta):
     clock=Clock(); s=ApprovalService(clock=clock); p=propose(s)
     object.__setattr__(p,"created_at",clock.now+created_delta); object.__setattr__(p,"expires_at",clock.now+expiry_delta)
-    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a")
+    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a",tenant_id="t")
 
 @pytest.mark.parametrize("confirmed_delta",[timedelta(microseconds=-1),timedelta(minutes=16)])
 def test_confirmation_time_must_be_inside_proposal_interval(confirmed_delta):
-    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s); c=s.confirm(p,approver_id="a")
+    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s); c=s.confirm(p,approver_id="a",tenant_id="t")
     object.__setattr__(c,"confirmed_at",p.created_at+confirmed_delta)
-    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",tenant_id="t",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
 
 class DateTimeSubclass(datetime): pass
 
@@ -150,7 +150,7 @@ class DateTimeSubclass(datetime): pass
 ])
 def test_each_proposal_time_requires_exact_utc_datetime(field,bad):
     s=ApprovalService(); p=propose(s); object.__setattr__(p,field,bad)
-    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a")
+    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a",tenant_id="t")
 
 @pytest.mark.parametrize("bad",[
     datetime(2026,1,1),
@@ -158,13 +158,13 @@ def test_each_proposal_time_requires_exact_utc_datetime(field,bad):
     DateTimeSubclass(2026,1,1,tzinfo=timezone.utc),
 ])
 def test_confirmation_requires_exact_utc_datetime(bad):
-    s=ApprovalService(); p=propose(s); c=s.confirm(p,approver_id="a"); object.__setattr__(c,"confirmed_at",bad)
-    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    s=ApprovalService(); p=propose(s); c=s.confirm(p,approver_id="a",tenant_id="t"); object.__setattr__(c,"confirmed_at",bad)
+    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",tenant_id="t",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
 
 def test_maximum_ttl_is_accepted_but_expiry_boundary_is_not():
-    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s,ttl=timedelta(hours=24)); c=s.confirm(p,approver_id="a")
+    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s,ttl=timedelta(hours=24)); c=s.confirm(p,approver_id="a",tenant_id="t")
     clock.now=p.expires_at
-    with pytest.raises(ApprovalInvalid) as error: s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    with pytest.raises(ApprovalInvalid) as error: s.assert_valid(c,case_id="c",tenant_id="t",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
     assert error.value.code == "expired"
 
 @pytest.mark.parametrize("now,ttl",[
@@ -179,10 +179,10 @@ def test_clock_near_datetime_max_normalizes_expiry_overflow(now,ttl):
 
 def test_persisted_approval_can_be_loaded_and_asserted_by_new_service():
     store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); secret=b"s"*32
-    first=ApprovalService(store=store,secret=secret); p=first.propose(case_id=case.case_id,case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
-    c=first.confirm(p,approver_id="a")
+    first=ApprovalService(store=store,secret=secret); p=first.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    c=first.confirm(p,approver_id="a",tenant_id="t")
     second=ApprovalService(store=store,secret=secret); loaded=second.load_confirmation(case_id=case.case_id,confirmation_id=c.confirmation_id,tenant_id="t")
-    second.assert_valid(loaded,case_id=case.case_id,case_version=0,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    second.assert_valid(loaded,case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
 
 def test_secret_must_be_exact_bytes_and_long_enough():
     class BytesSubclass(bytes): pass
@@ -192,8 +192,22 @@ def test_secret_must_be_exact_bytes_and_long_enough():
 def test_two_persistent_services_have_one_confirmation_winner():
     store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); secret=b"z"*32
     first=ApprovalService(store=store,secret=secret); second=ApprovalService(store=store,secret=secret)
-    p=first.propose(case_id=case.case_id,case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    p=first.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures=[pool.submit(service.confirm,p,approver_id="a") for service in (first,second)]
+        futures=[pool.submit(service.confirm,p,approver_id="a",tenant_id="t") for service in (first,second)]
     assert sum(f.exception() is None for f in futures)==1
     assert sum(isinstance(f.exception(),ApprovalAlreadyConfirmed) for f in futures)==1
+
+def test_persisted_approval_tenant_is_bound_across_all_operations():
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="tenant-a",customer_ref="c"); secret=b"q"*32
+    first=ApprovalService(store=store,secret=secret); second=ApprovalService(store=store,secret=secret)
+    with pytest.raises(ApprovalInvalid): first.propose(case_id=case.case_id,tenant_id="tenant-b",case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    proposal=first.propose(case_id=case.case_id,tenant_id="tenant-a",case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    with pytest.raises(ApprovalInvalid): first.confirm(proposal,approver_id="a",tenant_id="tenant-b")
+    confirmation=first.confirm(proposal,approver_id="a",tenant_id="tenant-a")
+    for operation in (
+        lambda:second.load_confirmation(case_id=case.case_id,confirmation_id=confirmation.confirmation_id,tenant_id="tenant-b"),
+        lambda:second.list_history(case_id=case.case_id,tenant_id="tenant-b"),
+        lambda:second.assert_valid(confirmation,case_id=case.case_id,tenant_id="tenant-b",case_version=0,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a"),
+    ):
+        with pytest.raises(ApprovalInvalid): operation()

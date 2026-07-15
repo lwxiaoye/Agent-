@@ -114,7 +114,7 @@ class ToolExecutor:
         if tool.risk is RiskLevel.FORBIDDEN or identity.state not in tool.allowed_states: raise ExecutionRejected("state_forbidden")
         if tool.risk is RiskLevel.WRITE:
             if approval is None or identity.approver_id is None: raise ExecutionRejected("approval_required")
-            try: self.approval_service.assert_valid(approval,case_id=identity.case_id,case_version=identity.case_version,tool_name=tool.name,tool_version=tool.version,arguments=arguments,approved_draft=approval.proposal.approved_draft,approver_id=identity.approver_id)
+            try: self.approval_service.assert_valid(approval,case_id=identity.case_id,tenant_id=identity.tenant_id,case_version=identity.case_version,tool_name=tool.name,tool_version=tool.version,arguments=arguments,approved_draft=approval.proposal.approved_draft,approver_id=identity.approver_id)
             except ApprovalInvalid: raise ExecutionRejected("approval_invalid") from None
             key=hashlib.sha256((identity.case_id+tool.name+approval.approval_digest).encode()).hexdigest()
         else:
@@ -199,7 +199,7 @@ class ToolExecutor:
             ticket=self.verifier.verify_repair_ticket(connector=self.connector,scope=scope,approved_draft=approved_draft,provisional_ticket=found).ticket
             outcome=ExecutionOutcome(ExecutionStatus.SUCCEEDED,self._safe_result(ticket),idempotency_key=key)
             return self._terminalize(run,identity,key,"succeeded",outcome,tool)
-        except VerificationFailed as exc: return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,exc.code,tool)
+        except VerificationFailed: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="remote_result_unverified",idempotency_key=key)
         except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="ledger_corrupt",idempotency_key=key)
 
     def _invoke(self, tool: Any, request: Any, context: SupportExecutionContext) -> Any:
