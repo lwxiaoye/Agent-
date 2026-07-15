@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,6 +35,15 @@ from connectors.base import (
 
 class _DefiniteWriteRejected(ConnectorError):
     """Internal marker for a response proving the write was rejected."""
+
+
+@dataclass(slots=True)
+class _WriteState:
+    lock: RLock = field(default_factory=RLock)
+    digest: str | None = None
+    status: str | None = None
+    draft: RepairDraft | None = None
+    ticket: RepairTicket | None = None
 
 
 _MAX_JSON_DEPTH = 20
@@ -215,10 +225,19 @@ class VendorSupportConnector:
         self._ticket_owners: dict[str, tuple[str, str]] = {}
         self._drafts_by_ref: dict[str, RepairDraft] = {}
         self._draft_owners: dict[str, tuple[str, str]] = {}
-        self._tickets_by_idempotency: dict[tuple[str, str, str], RepairTicket] = {}
-        self._drafts_by_idempotency: dict[tuple[str, str, str], RepairDraft] = {}
-        self._write_digests: dict[tuple[str, str, str], str] = {}
-        self._write_states: dict[tuple[str, str, str], str] = {}
+        # MVP retention is deliberately process-lifetime: evicting terminal keys
+        # would break the idempotency guarantee. Production can bound this with a
+        # durable store and retention policy keyed to the vendor's own TTL.
+        self._write_entries: dict[tuple[str, str, str], _WriteState] = {}
+
+    def _write_state(self, scoped_key: tuple[str, str, str]) -> _WriteState:
+        # Never wait on a per-key lock while holding this global map lock.
+        with self._lock:
+            state = self._write_entries.get(scoped_key)
+            if state is None:
+                state = _WriteState()
+                self._write_entries[scoped_key] = state
+            return state
 
     @classmethod
     def _valid_pinned_host(cls, host: str) -> bool:
@@ -447,21 +466,21 @@ class VendorSupportConnector:
             if draft is None or self._draft_owners.get(draft_ref) != scope_key:
                 raise NotFound("repair draft not found") from None
             self._assert_owner(self._device_owners, draft.device_ref, scope)
-            canonical = json.dumps(
-                draft.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-            )
-            digest = hashlib.sha256(canonical.encode()).hexdigest()
-            existing_digest = self._write_digests.get(scoped_key)
-            if existing_digest is not None and existing_digest != digest:
+        canonical = json.dumps(
+            draft.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+        )
+        digest = hashlib.sha256(canonical.encode()).hexdigest()
+        state = self._write_state(scoped_key)
+        with state.lock:
+            if state.digest is not None and state.digest != digest:
                 raise IdempotencyConflict("idempotency key payload conflict") from None
-            state = self._write_states.get(scoped_key)
-            if state == "succeeded":
-                return self._tickets_by_idempotency[scoped_key].model_copy(deep=True)
-            if state in {"inflight", "uncertain"}:
+            if state.status == "succeeded" and state.ticket is not None:
+                return state.ticket.model_copy(deep=True)
+            if state.status in {"inflight", "uncertain"}:
                 raise UncertainWrite("write outcome is uncertain; lookup required") from None
-            self._write_digests[scoped_key] = digest
-            self._drafts_by_idempotency[scoped_key] = draft
-            self._write_states[scoped_key] = "inflight"
+            state.digest = digest
+            state.draft = draft
+            state.status = "inflight"
             try:
                 result = self._model(
                     RepairTicket,
@@ -478,26 +497,26 @@ class VendorSupportConnector:
                 ):
                     raise InvalidConnectorResponse("vendor response reference mismatch") from None
             except _DefiniteWriteRejected:
-                self._write_states[scoped_key] = "absent"
+                state.status = "absent"
                 raise InvalidConnectorResponse("vendor write rejected") from None
             except (PermissionDenied, IdempotencyConflict, NotFound):
-                self._write_states[scoped_key] = "absent"
+                state.status = "absent"
                 raise
             except ConnectorError:
-                self._write_states[scoped_key] = "uncertain"
+                state.status = "uncertain"
                 raise UncertainWrite("write outcome is uncertain; lookup required") from None
-            ticket_owner = self._ticket_owners.get(result.ticket_id)
-            if ticket_owner is not None and ticket_owner != scope_key:
-                self._write_states[scoped_key] = "uncertain"
-                raise UncertainWrite("ticket identity conflict") from None
-            self._device_owners[draft.device_ref] = self._scope_key(scope)
-            self._ticket_owners[result.ticket_id] = self._scope_key(scope)
-            existing_ticket = self._tickets_by_idempotency.get(scoped_key)
-            if existing_ticket is not None and existing_ticket != result:
-                self._write_states[scoped_key] = "uncertain"
+            with self._lock:
+                ticket_owner = self._ticket_owners.get(result.ticket_id)
+                if ticket_owner is not None and ticket_owner != scope_key:
+                    state.status = "uncertain"
+                    raise UncertainWrite("ticket identity conflict") from None
+                self._device_owners[draft.device_ref] = scope_key
+                self._ticket_owners[result.ticket_id] = scope_key
+            if state.ticket is not None and state.ticket != result:
+                state.status = "uncertain"
                 raise UncertainWrite("idempotency result conflict") from None
-            self._tickets_by_idempotency[scoped_key] = result
-            self._write_states[scoped_key] = "succeeded"
+            state.ticket = result
+            state.status = "succeeded"
             return result.model_copy(deep=True)
 
     def get_repair_ticket_by_idempotency_key(
@@ -506,51 +525,48 @@ class VendorSupportConnector:
         _require_text_inputs(idempotency_key)
         scope_key = self._scope_key(scope)
         scoped_key = (*scope_key, idempotency_key)
-        self._lock.acquire()
-        try:
-            payload = self._request(
-                "POST",
-                "get_repair_ticket_by_idempotency_key",
-                scope=scope,
-                payload={"idempotency_key": idempotency_key},
-                write=True,
-            )
-            if not isinstance(payload, dict) or type(payload.get("found")) is not bool:
-                raise InvalidConnectorResponse("vendor response failed schema validation") from None
-            if payload["found"] is False:
-                if set(payload) != {"found"}:
+        state = self._write_state(scoped_key)
+        with state.lock:
+            try:
+                payload = self._request(
+                    "POST",
+                    "get_repair_ticket_by_idempotency_key",
+                    scope=scope,
+                    payload={"idempotency_key": idempotency_key},
+                    write=True,
+                )
+                if not isinstance(payload, dict) or type(payload.get("found")) is not bool:
                     raise InvalidConnectorResponse("vendor response failed schema validation") from None
-                if scoped_key in self._tickets_by_idempotency:
+                if payload["found"] is False:
+                    if set(payload) != {"found"}:
+                        raise InvalidConnectorResponse("vendor response failed schema validation") from None
+                    if state.ticket is not None:
+                        raise InvalidConnectorResponse("vendor response reference mismatch") from None
+                    state.status = "absent"
+                    return None
+                if set(payload) != {"found", "ticket"}:
+                    raise InvalidConnectorResponse("vendor response failed schema validation") from None
+                ticket = self._model(RepairTicket, payload["ticket"])
+                if state.draft is not None and (
+                    ticket.draft_ref != state.draft.draft_ref
+                    or ticket.device_ref != state.draft.device_ref
+                    or ticket.issue_code != state.draft.issue_code
+                ):
                     raise InvalidConnectorResponse("vendor response reference mismatch") from None
-                self._write_states[scoped_key] = "absent"
-                return None
-            if set(payload) != {"found", "ticket"}:
-                raise InvalidConnectorResponse("vendor response failed schema validation") from None
-            ticket = self._model(RepairTicket, payload["ticket"])
-            expected_draft = self._drafts_by_idempotency.get(scoped_key)
-            known_ticket = self._tickets_by_idempotency.get(scoped_key)
-            if expected_draft is not None and (
-                ticket.draft_ref != expected_draft.draft_ref
-                or ticket.device_ref != expected_draft.device_ref
-                or ticket.issue_code != expected_draft.issue_code
-            ):
-                raise InvalidConnectorResponse("vendor response reference mismatch") from None
-            if known_ticket is not None and ticket != known_ticket:
-                raise InvalidConnectorResponse("vendor response reference mismatch") from None
-            with self._lock:
-                owner = self._ticket_owners.get(ticket.ticket_id)
-                if owner is not None and owner != scope_key:
-                    raise NotFound("repair ticket not found") from None
-                self._ticket_owners[ticket.ticket_id] = scope_key
-                self._tickets_by_idempotency[scoped_key] = ticket
-                self._write_states[scoped_key] = "succeeded"
-            return ticket.model_copy(deep=True)
-        except ConnectorError:
-            if self._write_states.get(scoped_key) != "succeeded":
-                self._write_states[scoped_key] = "uncertain"
-            raise UncertainWrite("idempotency lookup outcome is uncertain") from None
-        finally:
-            self._lock.release()
+                if state.ticket is not None and ticket != state.ticket:
+                    raise InvalidConnectorResponse("vendor response reference mismatch") from None
+                with self._lock:
+                    owner = self._ticket_owners.get(ticket.ticket_id)
+                    if owner is not None and owner != scope_key:
+                        raise NotFound("repair ticket not found") from None
+                    self._ticket_owners[ticket.ticket_id] = scope_key
+                state.ticket = ticket
+                state.status = "succeeded"
+                return ticket.model_copy(deep=True)
+            except ConnectorError:
+                if state.status != "succeeded":
+                    state.status = "uncertain"
+                raise UncertainWrite("idempotency lookup outcome is uncertain") from None
 
     def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
         _require_text_inputs(ticket_id)

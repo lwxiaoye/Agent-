@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Event, Lock
 
 import pytest
 from pydantic import ValidationError
@@ -470,6 +471,63 @@ def test_vendor_success_is_cached_and_concurrent_same_key_sends_once():
         tickets = list(pool.map(lambda _: connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key"), range(16)))
     assert {ticket.ticket_id for ticket in tickets} == {"R-1"}
     assert len(session.calls) == 3
+
+
+def test_vendor_different_idempotency_keys_enter_transport_concurrently():
+    entered_count = [0]
+    entered_lock = Lock()
+    both_entered = Event()
+    release = Event()
+
+    class BlockingResponse(FakeResponse):
+        def iter_content(self, chunk_size):
+            with entered_lock:
+                entered_count[0] += 1
+                if entered_count[0] == 2:
+                    both_entered.set()
+            release.wait(timeout=2)
+            yield from super().iter_content(chunk_size)
+
+    now = "2026-01-01T00:00:00Z"
+    responses = [
+        BlockingResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+        BlockingResponse({"ticket_id": "R-2", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+    ]
+    connector, draft, _ = _vendor_ready_for_create(responses)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(connector.create_repair_ticket, scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key=key)
+            for key in ("key-1", "key-2")
+        ]
+        concurrent_entry = both_entered.wait(timeout=0.5)
+        release.set()
+        tickets = [future.result(timeout=2) for future in futures]
+    assert concurrent_entry
+    assert {ticket.ticket_id for ticket in tickets} == {"R-1", "R-2"}
+
+
+def test_vendor_create_and_lookup_same_key_are_serialized():
+    entered = Event()
+    release = Event()
+
+    class BlockingCreate(FakeResponse):
+        def iter_content(self, chunk_size):
+            entered.set()
+            release.wait(timeout=2)
+            yield from super().iter_content(chunk_size)
+
+    now = "2026-01-01T00:00:00Z"
+    create = BlockingCreate({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets")
+    lookup = FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")
+    connector, draft, session = _vendor_ready_for_create([create, lookup])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        create_future = pool.submit(connector.create_repair_ticket, scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+        assert entered.wait(timeout=1)
+        lookup_future = pool.submit(connector.get_repair_ticket_by_idempotency_key, scope=SCOPE_1, idempotency_key="key")
+        assert len(session.calls) == 3
+        release.set()
+        assert create_future.result(timeout=2) == lookup_future.result(timeout=2)
+    assert len(session.calls) == 4
 
 
 def test_vendor_uncertain_create_requires_lookup_before_resend():
