@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+import hashlib
+import hmac
+import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, field_serializer
 
 from harness.envelopes import (
     PROTECTED_ARGUMENTS,
@@ -24,6 +27,42 @@ class ContextRejected(ValueError):
     def __init__(self, message: str, *, path: str = "$") -> None:
         self.path = path
         super().__init__(f"{message} at {path}")
+
+
+class AuthorizedEvidenceRef(EvidenceRef):
+    """Frozen evidence snapshot included in an authorized context."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    metadata: Mapping[str, Any] = Field(default_factory=dict)
+
+    @field_serializer("metadata")
+    def serialize_metadata(self, metadata: Mapping[str, Any]) -> dict[str, Any]:
+        return _deep_thaw(metadata)
+
+
+class AuthorizedContextEnvelope(ContextEnvelope):
+    """Frozen context whose authorization-bearing fields cannot be rebound."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    known_fields: Mapping[str, Any] = Field(default_factory=dict)
+    evidence: tuple[AuthorizedEvidenceRef, ...] = ()
+    _authorization_seal: str = PrivateAttr(default="")
+
+    @field_serializer("known_fields")
+    def serialize_known_fields(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        return _deep_thaw(fields)
+
+    def seal_authorization_snapshot(self) -> None:
+        self._authorization_seal = _authorization_fingerprint(self)
+
+    def verify_authorization_snapshot(self) -> None:
+        current = _authorization_fingerprint(self)
+        if not self._authorization_seal or not hmac.compare_digest(
+            self._authorization_seal, current
+        ):
+            raise ContextRejected("authorized context was modified")
 
 
 class ContextAssembler:
@@ -47,7 +86,7 @@ class ContextAssembler:
         copied_evidence = _copy_evidence(evidence)
 
         try:
-            context = ContextEnvelope.model_validate(
+            context = AuthorizedContextEnvelope.model_validate(
                 {
                     "case_id": case_id,
                     "state": normalized_state,
@@ -62,6 +101,7 @@ class ContextAssembler:
             raise ContextRejected("context envelope is invalid") from exc
 
         object.__setattr__(context, "known_fields", _deep_freeze(fields))
+        context.seal_authorization_snapshot()
         return context
 
 
@@ -104,8 +144,8 @@ def _unique_tools(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
-def _copy_evidence(values: Sequence[EvidenceRef]) -> tuple[EvidenceRef, ...]:
-    result: list[EvidenceRef] = []
+def _copy_evidence(values: Sequence[EvidenceRef]) -> tuple[AuthorizedEvidenceRef, ...]:
+    result: list[AuthorizedEvidenceRef] = []
     identifiers: set[str] = set()
     try:
         for index, value in enumerate(values):
@@ -115,7 +155,8 @@ def _copy_evidence(values: Sequence[EvidenceRef]) -> tuple[EvidenceRef, ...]:
             payload["metadata"] = _validate_json(
                 payload["metadata"], f"evidence[{index}].metadata"
             )
-            copied = EvidenceRef.model_validate(payload)
+            payload["metadata"] = _deep_freeze(payload["metadata"])
+            copied = AuthorizedEvidenceRef.model_validate(payload)
             if copied.id in identifiers:
                 raise ContextRejected("duplicate evidence id", path=f"evidence[{index}].id")
             identifiers.add(copied.id)
@@ -125,19 +166,63 @@ def _copy_evidence(values: Sequence[EvidenceRef]) -> tuple[EvidenceRef, ...]:
     return tuple(result)
 
 
-def _validate_json(value: Any, path: str) -> Any:
+def _validate_json(
+    value: Any,
+    path: str,
+    *,
+    depth: int = 0,
+    active: set[int] | None = None,
+    nodes: list[int] | None = None,
+) -> Any:
+    if active is None:
+        active = set()
+    if nodes is None:
+        nodes = [0]
+    nodes[0] += 1
+    if depth > 24 or nodes[0] > 2048:
+        raise ContextRejected("JSON value exceeds complexity limit", path=path)
+
     if isinstance(value, Mapping):
-        copied: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ContextRejected("JSON object keys must be strings", path=path)
-            item_path = f"{path}.{key}" if path else key
-            if _is_protected_key(key):
-                raise ContextRejected("protected field is not allowed", path=item_path)
-            copied[key] = _validate_json(item, item_path)
-        return copied
+        identity = id(value)
+        if identity in active:
+            raise ContextRejected("cyclic JSON value is not allowed", path=path)
+        active.add(identity)
+        try:
+            copied: dict[str, Any] = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ContextRejected("JSON object keys must be strings", path=path)
+                item_path = f"{path}.{key}" if path else key
+                if _is_protected_key(key):
+                    raise ContextRejected("protected field is not allowed", path=item_path)
+                copied[key] = _validate_json(
+                    item,
+                    item_path,
+                    depth=depth + 1,
+                    active=active,
+                    nodes=nodes,
+                )
+            return copied
+        finally:
+            active.remove(identity)
     if isinstance(value, list):
-        return [_validate_json(item, f"{path}[{index}]") for index, item in enumerate(value)]
+        identity = id(value)
+        if identity in active:
+            raise ContextRejected("cyclic JSON value is not allowed", path=path)
+        active.add(identity)
+        try:
+            return [
+                _validate_json(
+                    item,
+                    f"{path}[{index}]",
+                    depth=depth + 1,
+                    active=active,
+                    nodes=nodes,
+                )
+                for index, item in enumerate(value)
+            ]
+        finally:
+            active.remove(identity)
     if value is None or isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float) and math.isfinite(value):
@@ -173,3 +258,37 @@ class _FrozenDict(dict[str, Any]):
     popitem = _blocked
     setdefault = _blocked
     update = _blocked
+    __ior__ = _blocked
+
+
+def _deep_thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _deep_thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_deep_thaw(item) for item in value]
+    return value
+
+
+def _authorization_fingerprint(context: AuthorizedContextEnvelope) -> str:
+    payload = {
+        "allowed_decisions": [item.value for item in context.allowed_decisions],
+        "allowed_tools": list(context.allowed_tools),
+        "known_fields": _deep_thaw(context.known_fields),
+        "evidence": [
+            {
+                "id": item.id,
+                "source": item.source,
+                "summary": item.summary,
+                "metadata": _deep_thaw(item.metadata),
+            }
+            for item in context.evidence
+        ],
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

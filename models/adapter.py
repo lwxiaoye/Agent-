@@ -24,6 +24,10 @@ class ModelUnavailable(ModelError):
 class ModelOutputInvalid(ModelError):
     """Raised when model output is not a valid decision envelope."""
 
+    def __init__(self, message: str, *, repair_summary: str = "invalid_output") -> None:
+        self.repair_summary = repair_summary
+        super().__init__(message)
+
 
 @runtime_checkable
 class ModelAdapter(Protocol):

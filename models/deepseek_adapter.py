@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import requests
@@ -21,6 +21,9 @@ _SYSTEM_PROMPT = (
     "Do not output prose, Markdown, code fences, or tool calls."
 )
 _MAX_REPAIR_OUTPUT = 2000
+_MAX_REDACTION_DEPTH = 24
+_MAX_REDACTION_NODES = 512
+_MAX_REDACTION_STRING = 256
 
 
 class DeepSeekAdapter:
@@ -36,7 +39,7 @@ class DeepSeekAdapter:
         self.base_url = settings.deepseek_base_url.rstrip("/")
         self.model = settings.deepseek_model
         self.timeout = settings.http_timeout
-        self.session = session or requests.Session()
+        self.session = session if session is not None else requests.Session()
 
     def decide(self, context: ContextEnvelope) -> DecisionEnvelope:
         if not isinstance(context, ContextEnvelope):
@@ -62,8 +65,8 @@ class DeepSeekAdapter:
             repaired_content = self._request_content(repair)
             try:
                 return _validate_content(repaired_content)
-            except ModelOutputInvalid as exc:
-                raise ModelOutputInvalid("model output remained invalid after repair") from exc
+            except ModelOutputInvalid:
+                raise ModelOutputInvalid("model output remained invalid after repair") from None
 
     def _request_content(self, messages: list[dict[str, str]]) -> str:
         payload = {
@@ -84,13 +87,13 @@ class DeepSeekAdapter:
                 timeout=self.timeout,
             )
             response.raise_for_status()
-        except (requests.RequestException, TimeoutError) as exc:
-            raise ModelUnavailable("model transport is unavailable") from exc
+        except (requests.RequestException, TimeoutError):
+            raise ModelUnavailable("model transport is unavailable") from None
 
         try:
             content = response.json()["choices"][0]["message"]["content"]
-        except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ModelOutputInvalid("model response content is missing") from exc
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            raise ModelOutputInvalid("model response content is missing") from None
         if not isinstance(content, str):
             raise ModelOutputInvalid("model response content must be text")
         return content
@@ -98,36 +101,65 @@ class DeepSeekAdapter:
 
 def _validate_content(content: str) -> DecisionEnvelope:
     try:
-        return DecisionEnvelope.model_validate_json(content)
-    except (ValidationError, ValueError, TypeError) as exc:
-        raise ModelOutputInvalid("model output is not a valid decision JSON object") from exc
+        parsed = json.loads(content, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError, OverflowError):
+        raise ModelOutputInvalid(
+            "model output is not valid JSON", repair_summary="invalid_json"
+        ) from None
+    try:
+        return DecisionEnvelope.model_validate(parsed)
+    except ValidationError as exc:
+        summary = _validation_summary(exc)
+        raise ModelOutputInvalid(
+            "model output failed decision validation", repair_summary=summary
+        ) from None
 
 
 def _repair_message(content: str, error: ModelOutputInvalid) -> str:
-    safe_output = _redact_invalid_output(content)[:_MAX_REPAIR_OUTPUT]
+    safe_output = _redact_invalid_output(content)
     return (
-        "Validation failed: "
-        f"{error}. Return a corrected DecisionEnvelope JSON object only. "
+        f"Validation failed: {error.repair_summary}. "
+        "Return a corrected DecisionEnvelope JSON object only. "
         f"Invalid JSON: {safe_output}"
     )
 
 
 def _redact_invalid_output(content: str) -> str:
     try:
-        value = json.loads(content)
-    except (json.JSONDecodeError, TypeError):
-        redacted = content
-        for marker in (*PROTECTED_ARGUMENTS, "token", "password", "secret"):
-            redacted = re.sub(
-                rf'(?i)(["\']?[^"\']*{re.escape(marker)}[^"\']*["\']?\s*[:=]\s*)["\']?[^,\s}}]+',
-                r"\1<redacted>",
-                redacted,
-            )
-        return redacted
-    return json.dumps(_redact_json(value), ensure_ascii=False, separators=(",", ":"))
+        value = json.loads(content, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError, OverflowError):
+        return "<invalid-json-redacted>"
+    try:
+        redacted = _redact_json(value, state=_RedactionState())
+        rendered = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return "<invalid-json-redacted>"
+    if len(rendered) > _MAX_REPAIR_OUTPUT:
+        return '{"output":"<valid-json-too-large>"}'
+    return rendered
 
 
-def _redact_json(value: Any) -> Any:
+def _validation_summary(error: ValidationError) -> str:
+    safe = [
+        {"code": item["type"]}
+        for item in error.errors(
+            include_url=False,
+            include_context=False,
+            include_input=False,
+        )
+    ]
+    return json.dumps(safe[:8], separators=(",", ":"))
+
+
+@dataclass
+class _RedactionState:
+    nodes: int = 0
+
+
+def _redact_json(value: Any, *, state: _RedactionState, depth: int = 0) -> Any:
+    state.nodes += 1
+    if depth > _MAX_REDACTION_DEPTH or state.nodes > _MAX_REDACTION_NODES:
+        return "<truncated>"
     if isinstance(value, Mapping):
         result = {}
         for key, item in value.items():
@@ -135,10 +167,20 @@ def _redact_json(value: Any) -> Any:
             if normalized in PROTECTED_ARGUMENTS or any(
                 marker in normalized for marker in ("token", "password", "secret")
             ):
-                result[key] = "<redacted>"
+                result["<redacted-field>"] = "<redacted>"
             else:
-                result[key] = _redact_json(item)
+                result[key] = _redact_json(item, state=state, depth=depth + 1)
         return result
     if isinstance(value, list):
-        return [_redact_json(item) for item in value]
+        return [
+            _redact_json(item, state=state, depth=depth + 1)
+            for item in value[:_MAX_REDACTION_NODES]
+        ]
+    if isinstance(value, str) and len(value) > _MAX_REDACTION_STRING:
+        return value[:_MAX_REDACTION_STRING] + "<truncated>"
     return value
+
+
+def _reject_json_constant(value: str) -> None:
+    del value
+    raise ValueError("non-finite JSON number")

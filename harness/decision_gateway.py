@@ -8,6 +8,26 @@ from dataclasses import dataclass
 from typing import Any
 
 from harness.envelopes import PROTECTED_ARGUMENTS, ContextEnvelope, DecisionEnvelope, DecisionKind
+from harness.context import AuthorizedContextEnvelope
+
+
+_MAX_JSON_DEPTH = 24
+_MAX_JSON_NODES = 2048
+_MAX_JSON_CHARS = 100_000
+
+
+class _SnapshotInvalid(ValueError):
+    pass
+
+
+class _ProtectedArgument(ValueError):
+    pass
+
+
+@dataclass
+class _SnapshotState:
+    nodes: int = 0
+    chars: int = 0
 
 
 class DecisionRejected(ValueError):
@@ -53,25 +73,23 @@ class DecisionGateway:
             raise DecisionRejected("invalid_decision")
 
         try:
-            arguments = decision.arguments
-            protected = _protected_paths(arguments)
-        except Exception as exc:
-            raise DecisionRejected("invalid_decision") from exc
-        if protected:
+            decision_payload = _snapshot_decision(decision)
+        except _ProtectedArgument:
             raise DecisionRejected("protected_argument")
+        except Exception:
+            raise DecisionRejected("invalid_decision") from None
 
         try:
-            validated_context = ContextEnvelope.model_validate(
-                context.model_dump(mode="python", round_trip=True, warnings="none")
-            )
-            validated = DecisionEnvelope.model_validate(
-                decision.model_dump(mode="python", round_trip=True, warnings="none")
-            )
+            if isinstance(context, AuthorizedContextEnvelope):
+                context.verify_authorization_snapshot()
+            context_payload = _snapshot_context(context)
+            validated_context = ContextEnvelope.model_validate(context_payload)
+            validated = DecisionEnvelope.model_validate(decision_payload)
             allowed_decisions = tuple(validated_context.allowed_decisions)
             allowed_tools = tuple(validated_context.allowed_tools)
             evidence_ids = {item.id for item in validated_context.evidence}
-        except Exception as exc:
-            raise DecisionRejected("invalid_decision") from exc
+        except Exception:
+            raise DecisionRejected("invalid_decision") from None
 
         if validated.decision not in allowed_decisions:
             raise DecisionRejected("state_forbidden")
@@ -101,20 +119,148 @@ class DecisionGateway:
         )
 
 
-def _protected_paths(value: Any) -> list[str]:
-    found: list[str] = []
-    stack = [("", value)]
-    while stack:
-        path, current = stack.pop()
-        if isinstance(current, Mapping):
-            for key, item in current.items():
-                item_path = f"{path}.{key}" if path else str(key)
-                normalized = str(key).casefold()
-                if normalized in PROTECTED_ARGUMENTS or any(
-                    marker in normalized for marker in ("token", "password", "secret")
+def _snapshot_decision(decision: DecisionEnvelope) -> dict[str, Any]:
+    arguments = _bounded_json_snapshot(decision.arguments, reject_protected=True)
+    evidence_ids = _string_sequence(decision.evidence_ids)
+    return {
+        "decision": decision.decision,
+        "tool_name": decision.tool_name,
+        "arguments": arguments,
+        "evidence_ids": evidence_ids,
+        "confidence": decision.confidence,
+        "user_message": decision.user_message,
+    }
+
+
+def _snapshot_context(context: ContextEnvelope) -> dict[str, Any]:
+    decisions = tuple(context.allowed_decisions)
+    tools = _string_sequence(context.allowed_tools)
+    if len(set(decisions)) != len(decisions) or len(set(tools)) != len(tools):
+        raise _SnapshotInvalid
+
+    evidence_payloads: list[dict[str, Any]] = []
+    evidence_ids: set[str] = set()
+    for item in tuple(context.evidence):
+        if not hasattr(item, "id"):
+            raise _SnapshotInvalid
+        identifier = item.id
+        if not isinstance(identifier, str) or identifier in evidence_ids:
+            raise _SnapshotInvalid
+        evidence_ids.add(identifier)
+        source = item.source
+        summary = item.summary
+        if not isinstance(source, str) or (summary is not None and not isinstance(summary, str)):
+            raise _SnapshotInvalid
+        evidence_payloads.append(
+            {
+                "id": identifier,
+                "source": source,
+                "summary": summary,
+                "metadata": _bounded_json_snapshot(item.metadata),
+            }
+        )
+
+    return {
+        "case_id": context.case_id,
+        "state": context.state,
+        "customer_message": context.customer_message,
+        "allowed_decisions": decisions,
+        "allowed_tools": tools,
+        "known_fields": _bounded_json_snapshot(context.known_fields),
+        "evidence": evidence_payloads,
+    }
+
+
+def _string_sequence(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise _SnapshotInvalid
+    result = tuple(value)
+    if any(not isinstance(item, str) for item in result):
+        raise _SnapshotInvalid
+    if sum(len(item) for item in result) > _MAX_JSON_CHARS:
+        raise _SnapshotInvalid
+    return result
+
+
+def _bounded_json_snapshot(value: Any, *, reject_protected: bool = False) -> Any:
+    return _snapshot_value(
+        value,
+        depth=0,
+        active=set(),
+        state=_SnapshotState(),
+        reject_protected=reject_protected,
+    )
+
+
+def _snapshot_value(
+    value: Any,
+    *,
+    depth: int,
+    active: set[int],
+    state: _SnapshotState,
+    reject_protected: bool,
+) -> Any:
+    state.nodes += 1
+    if depth > _MAX_JSON_DEPTH or state.nodes > _MAX_JSON_NODES:
+        raise _SnapshotInvalid
+
+    if isinstance(value, Mapping):
+        identity = id(value)
+        if identity in active:
+            raise _SnapshotInvalid
+        active.add(identity)
+        try:
+            result = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise _SnapshotInvalid
+                state.chars += len(key)
+                normalized = key.casefold()
+                if reject_protected and (
+                    normalized in PROTECTED_ARGUMENTS
+                    or any(marker in normalized for marker in ("token", "password", "secret"))
                 ):
-                    found.append(item_path)
-                stack.append((item_path, item))
-        elif isinstance(current, (list, tuple)):
-            stack.extend((f"{path}[{index}]", item) for index, item in enumerate(current))
-    return found
+                    raise _ProtectedArgument
+                result[key] = _snapshot_value(
+                    item,
+                    depth=depth + 1,
+                    active=active,
+                    state=state,
+                    reject_protected=reject_protected,
+                )
+            return result
+        finally:
+            active.remove(identity)
+
+    if isinstance(value, (list, tuple)):
+        identity = id(value)
+        if identity in active:
+            raise _SnapshotInvalid
+        active.add(identity)
+        try:
+            return [
+                _snapshot_value(
+                    item,
+                    depth=depth + 1,
+                    active=active,
+                    state=state,
+                    reject_protected=reject_protected,
+                )
+                for item in value
+            ]
+        finally:
+            active.remove(identity)
+
+    if value is None or isinstance(value, (str, bool)):
+        if isinstance(value, str):
+            state.chars += len(value)
+        if state.chars > _MAX_JSON_CHARS:
+            raise _SnapshotInvalid
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > 4096:
+            raise _SnapshotInvalid
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise _SnapshotInvalid

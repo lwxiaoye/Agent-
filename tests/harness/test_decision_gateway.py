@@ -154,3 +154,148 @@ def test_gateway_revalidates_context_constructed_without_pydantic_checks():
     )
 
     _assert_code("invalid_decision", context=damaged)
+
+
+def test_failed_context_mutation_cannot_expand_tool_authority():
+    from harness.context import ContextAssembler
+
+    context = ContextAssembler().assemble(
+        case_id="case-1",
+        state="DIAGNOSING",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.PROPOSE_TOOL,),
+        allowed_tools=("lookup_warranty",),
+        authorized_fields={},
+        evidence=(EvidenceRef(id="ev-1", source="manual"),),
+    )
+    with pytest.raises(Exception):
+        context.allowed_tools += ("delete_account",)
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="delete_account",
+        evidence_ids=["ev-1"],
+    )
+
+    _assert_code("tool_forbidden", context=context, decision=decision)
+
+
+def test_failed_context_mutation_cannot_expand_evidence_authority():
+    from harness.context import ContextAssembler
+
+    context = ContextAssembler().assemble(
+        case_id="case-1",
+        state="DIAGNOSING",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.PROPOSE_TOOL,),
+        allowed_tools=("lookup_warranty",),
+        authorized_fields={},
+        evidence=(EvidenceRef(id="ev-1", source="manual"),),
+    )
+    with pytest.raises(Exception):
+        context.evidence += (EvidenceRef(id="forged", source="user"),)
+    decision = _decision(
+        decision="propose_tool",
+        tool_name="lookup_warranty",
+        evidence_ids=["forged"],
+    )
+
+    _assert_code("unknown_evidence", context=context, decision=decision)
+
+
+@pytest.mark.parametrize("target", ["allowed_tools", "evidence", "metadata"])
+def test_gateway_detects_low_level_authority_tampering(target):
+    from harness.context import ContextAssembler
+
+    context = ContextAssembler().assemble(
+        case_id="case-1",
+        state="DIAGNOSING",
+        customer_message="x",
+        allowed_decisions=(DecisionKind.PROPOSE_TOOL,),
+        allowed_tools=("lookup_warranty",),
+        authorized_fields={},
+        evidence=(EvidenceRef(id="ev-1", source="manual", metadata={"page": 1}),),
+    )
+    if target == "allowed_tools":
+        object.__setattr__(context, "allowed_tools", ("delete_account",))
+    elif target == "evidence":
+        object.__setattr__(
+            context,
+            "evidence",
+            (EvidenceRef(id="forged", source="user"),),
+        )
+    else:
+        object.__setattr__(context.evidence[0], "metadata", {"forged": True})
+
+    _assert_code("invalid_decision", context=context)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"bad": object()},
+        {1: "non-string-key"},
+        {"bad": float("nan")},
+        {"bad": float("inf")},
+    ],
+)
+def test_gateway_rejects_malformed_argument_json(arguments):
+    damaged = DecisionEnvelope.model_construct(
+        decision=DecisionKind.ASK_CLARIFICATION,
+        tool_name=None,
+        arguments=arguments,
+        evidence_ids=(),
+        confidence=0.9,
+        user_message="x",
+    )
+
+    _assert_code("invalid_decision", decision=damaged)
+
+
+def test_gateway_rejects_cyclic_and_excessively_deep_arguments():
+    cycle = {}
+    cycle["self"] = cycle
+    cyclic = DecisionEnvelope.model_construct(
+        decision=DecisionKind.ASK_CLARIFICATION,
+        tool_name=None,
+        arguments=cycle,
+        evidence_ids=(),
+        confidence=0.9,
+        user_message="x",
+    )
+    _assert_code("invalid_decision", decision=cyclic)
+
+    deep = {}
+    cursor = deep
+    for _ in range(40):
+        cursor["next"] = {}
+        cursor = cursor["next"]
+    bomb = DecisionEnvelope.model_construct(
+        decision=DecisionKind.ASK_CLARIFICATION,
+        tool_name=None,
+        arguments=deep,
+        evidence_ids=(),
+        confidence=0.9,
+        user_message="x",
+    )
+    _assert_code("invalid_decision", decision=bomb)
+
+
+def test_gateway_rejects_malformed_context_evidence_and_known_fields():
+    cycle = {}
+    cycle["self"] = cycle
+    for known_fields, evidence in (
+        ({"bad": object()}, ()),
+        ({"bad": float("nan")}, ()),
+        (cycle, ()),
+        ({}, (object(),)),
+    ):
+        damaged = ContextEnvelope.model_construct(
+            case_id="case-1",
+            state="diagnosing",
+            customer_message="x",
+            allowed_decisions=(DecisionKind.ASK_CLARIFICATION,),
+            allowed_tools=(),
+            known_fields=known_fields,
+            evidence=evidence,
+        )
+        _assert_code("invalid_decision", context=damaged)

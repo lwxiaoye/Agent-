@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 
+from pydantic import ValidationError
 import pytest
 
 from harness.context import ContextAssembler, ContextRejected
@@ -73,6 +74,46 @@ def test_context_defensively_copies_and_deeply_freezes_authorized_fields():
     with pytest.raises(TypeError):
         context.known_fields["new"] = "blocked"
     assert "tampered" not in context.model_dump_json()
+
+
+def test_context_freezes_all_authorization_fields_and_evidence():
+    evidence = EvidenceRef(
+        id="ev-1",
+        source="manual",
+        metadata={"nested": {"pages": [1]}},
+    )
+    context = _assemble(
+        allowed_tools=("lookup",),
+        evidence=(evidence,),
+    )
+
+    for field, value in (
+        ("allowed_decisions", (DecisionKind.ESCALATE,)),
+        ("allowed_tools", ("delete_account",)),
+        ("evidence", (EvidenceRef(id="forged", source="user"),)),
+    ):
+        with pytest.raises(ValidationError):
+            setattr(context, field, value)
+
+    with pytest.raises(ValidationError):
+        context.evidence[0].id = "forged"
+    with pytest.raises(TypeError):
+        context.evidence[0].metadata["nested"]["pages"] += (2,)
+    with pytest.raises(TypeError):
+        context.known_fields |= {"forged": True}
+    assert "forged" not in context.known_fields
+
+    assert context.model_dump()["evidence"][0]["metadata"] == {
+        "nested": {"pages": [1]}
+    }
+
+
+def test_context_rejects_cyclic_authorized_fields_without_recursing_forever():
+    cycle = {}
+    cycle["self"] = cycle
+
+    with pytest.raises(ContextRejected):
+        _assemble(authorized_fields=cycle)
 
 
 def test_context_deduplicates_allowed_values_and_copies_evidence():
