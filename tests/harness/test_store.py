@@ -44,6 +44,23 @@ def test_events_are_append_only_and_advance_version():
         "agent_message",
     ]
 
+def test_approval_confirmation_is_append_only_and_unique_per_proposal():
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="demo",customer_ref="c")
+    proposal=store.create_approval(case.case_id,expected_version=0,details={"original":True})
+    before=store.get_approval(case.case_id,proposal.approval_id)
+    confirmation=store.append_approval_confirmation(case.case_id,proposal.approval_id,expected_version=0,details={"approved":True})
+    assert store.get_approval(case.case_id,proposal.approval_id)==before
+    assert store.get_approval_confirmation(case.case_id,confirmation.confirmation_id)==confirmation
+    assert store.list_approval_confirmations(case.case_id)==[confirmation]
+    with pytest.raises(RecordConflict): store.append_approval_confirmation(case.case_id,proposal.approval_id,expected_version=0,details={})
+
+def test_migration_defines_append_only_approval_confirmations():
+    sql=(Path(__file__).parents[2]/"migrations"/"001_harness.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS approval_confirmations" in sql
+    assert "uq_approval_confirmations_proposal UNIQUE (proposal_id)" in sql
+    assert "fk_approval_confirmations_proposal" in sql
+    assert "FOREIGN KEY (proposal_id, case_id, tenant_id)" in sql
+
 
 def test_stale_case_version_is_rejected():
     store = InMemoryCaseStore()

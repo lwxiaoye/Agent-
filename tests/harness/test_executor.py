@@ -189,6 +189,13 @@ def test_stale_pending_write_reconciles_by_lookup_without_handler_replay():
     outcome=executor.execute(decision(),identity=identity,approval=confirmation)
     assert outcome.status is ExecutionStatus.SUCCEEDED and connector.calls == 0
 
+def test_pending_lookup_none_preserves_pending_for_original_worker():
+    connector,executor,identity,confirmation=setup(); key=__import__("hashlib").sha256((identity.case_id+"create_repair_ticket"+confirmation.approval_digest).encode()).hexdigest()
+    run=executor.store.create_tool_run(identity.case_id,expected_version=identity.case_version,tool_name="create_repair_ticket",arguments={"draft_ref":"D-1"},idempotency_key=key,tenant_id="t")
+    connector.get_repair_ticket_by_idempotency_key=Mock(return_value=None)
+    outcome=executor.execute(decision(),identity=identity,approval=confirmation)
+    assert outcome.code=="remote_result_not_observed" and executor.store.get_tool_run(identity.case_id,run.tool_run_id).status=="pending" and connector.calls==0
+
 @pytest.mark.parametrize("mutation",["extra","status_mismatch","tool_version"])
 def test_corrupt_terminal_schema_fails_safe_without_handler(mutation):
     connector,executor,identity,confirmation=setup(); executor.execute(decision(),identity=identity,approval=confirmation)

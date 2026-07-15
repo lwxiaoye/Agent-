@@ -10,6 +10,7 @@ from uuid import uuid4
 from harness.state_machine import CaseState
 from harness.store import (
     ApprovalRecord,
+    ApprovalConfirmationRecord,
     AuditEntry,
     CaseEvent,
     CaseNotFound,
@@ -214,7 +215,8 @@ class PostgresCaseStore:
         return self._tool_run(row)
 
     def create_approval(self, case_id: str, *, expected_version: int,
-                        details: Mapping[str, Any], tenant_id: str | None = None) -> ApprovalRecord:
+                        details: Mapping[str, Any], tenant_id: str | None = None,
+                        approval_id: str | None = None) -> ApprovalRecord:
         details_json = _json(details)
         try:
             row = self._checked_write_one(
@@ -225,7 +227,7 @@ class PostgresCaseStore:
                    RETURNING approval_id, case_id, tenant_id, status, details, decision,
                              created_at, updated_at""",
                 lambda actual_tenant: (
-                    str(uuid4()), case_id, actual_tenant, "pending", details_json
+                    approval_id or str(uuid4()), case_id, actual_tenant, "pending", details_json
                 ),
             )
         except Exception as exc:
@@ -254,6 +256,37 @@ class PostgresCaseStore:
                FROM approvals WHERE case_id = %s ORDER BY created_at""", (case_id,)
         )
         return [self._approval(row) for row in rows]
+
+    def append_approval_confirmation(self, case_id: str, proposal_id: str, *, expected_version: int,
+                        details: Mapping[str, Any], tenant_id: str | None = None,
+                        confirmation_id: str | None = None) -> ApprovalConfirmationRecord:
+        details_json=_json(details); confirmation_id=confirmation_id or str(uuid4())
+        try:
+            row=self._checked_write_one(case_id,expected_version,tenant_id,
+                """INSERT INTO approval_confirmations
+                       (confirmation_id, proposal_id, case_id, tenant_id, details)
+                   VALUES (%s, %s, %s, %s, %s::jsonb)
+                   RETURNING confirmation_id, proposal_id, case_id, tenant_id, details, created_at""",
+                lambda actual_tenant:(confirmation_id,proposal_id,case_id,actual_tenant,details_json))
+        except Exception as exc:
+            if (_is_primary_key_violation(exc,"approval_confirmations_pkey")
+                    or _is_primary_key_violation(exc,"uq_approval_confirmations_proposal")):
+                raise RecordConflict("approval already confirmed") from exc
+            raise
+        return self._approval_confirmation(row)
+
+    def get_approval_confirmation(self, case_id: str, confirmation_id: str, *, tenant_id: str | None = None) -> ApprovalConfirmationRecord:
+        self.get_case(case_id,tenant_id=tenant_id)
+        row=self._read_one("""SELECT confirmation_id, proposal_id, case_id, tenant_id, details, created_at
+            FROM approval_confirmations WHERE case_id = %s AND confirmation_id = %s""",(case_id,confirmation_id))
+        if row is None: raise RecordNotFound(f"approval confirmation not found: {confirmation_id}")
+        return self._approval_confirmation(row)
+
+    def list_approval_confirmations(self, case_id: str, *, tenant_id: str | None = None) -> list[ApprovalConfirmationRecord]:
+        self.get_case(case_id,tenant_id=tenant_id)
+        rows=self._read_all("""SELECT confirmation_id, proposal_id, case_id, tenant_id, details, created_at
+            FROM approval_confirmations WHERE case_id = %s ORDER BY created_at""",(case_id,))
+        return [self._approval_confirmation(row) for row in rows]
 
     def update_approval(self, case_id: str, approval_id: str, *, expected_version: int,
                         status: str, decision: Mapping[str, Any] | None = None,
@@ -421,3 +454,7 @@ class PostgresCaseStore:
     def _approval(row: tuple[Any, ...]) -> ApprovalRecord:
         return ApprovalRecord(str(row[0]), str(row[1]), row[2], row[3],
                               _snapshot(row[4]), _snapshot(row[5]), row[6], row[7])
+
+    @staticmethod
+    def _approval_confirmation(row: tuple[Any, ...]) -> ApprovalConfirmationRecord:
+        return ApprovalConfirmationRecord(str(row[0]),str(row[1]),str(row[2]),row[3],_snapshot(row[4]),row[5])

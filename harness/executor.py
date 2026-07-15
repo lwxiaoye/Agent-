@@ -75,12 +75,8 @@ _KEY_LOCKS: dict[str,_LockEntry]={}
 
 
 class ToolExecutor:
-    def __init__(self, *, registry: ToolRegistry, store: CaseStore, approval_service: ApprovalService, connector: Any | None = None, verifier: ResultVerifier | None = None,
-                 clock: Any | None = None, pending_lease: timedelta = timedelta(minutes=2)):
+    def __init__(self, *, registry: ToolRegistry, store: CaseStore, approval_service: ApprovalService, connector: Any | None = None, verifier: ResultVerifier | None = None):
         self.registry=registry; self.store=store; self.approval_service=approval_service; self.connector=connector; self.verifier=verifier or ResultVerifier()
-        self._clock=clock or (lambda:datetime.now(timezone.utc))
-        if type(pending_lease) is not timedelta or pending_lease <= timedelta(0): raise ValueError("invalid pending lease")
-        self._pending_lease=pending_lease
 
     @property
     def active_lock_count(self) -> int:
@@ -194,15 +190,12 @@ class ToolExecutor:
 
     def _reconcile_pending(self, run: Any, tool: Any, identity: ExecutionIdentity, key: str, approved_draft: Any) -> ExecutionOutcome:
         try:
-            now=self._clock()
-            if type(now) is not datetime or now.tzinfo is not timezone.utc or type(run.updated_at) is not datetime or run.updated_at.tzinfo is not timezone.utc: raise ValueError
-            if now-run.updated_at <= self._pending_lease: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="execution_in_progress",idempotency_key=key)
             if tool.name != "create_repair_ticket" or self.connector is None:
-                return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,"orphaned_no_remote_result",tool)
+                return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="execution_in_progress",idempotency_key=key)
             scope=SupportScope(tenant_id=identity.tenant_id,customer_ref=identity.customer_ref)
             try: found=self.connector.get_repair_ticket_by_idempotency_key(scope=scope,idempotency_key=key)
-            except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="lookup_uncertain",idempotency_key=key)
-            if found is None: return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,"orphaned_no_remote_result",tool)
+            except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="remote_state_unknown",idempotency_key=key)
+            if found is None: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="remote_result_not_observed",idempotency_key=key)
             ticket=self.verifier.verify_repair_ticket(connector=self.connector,scope=scope,approved_draft=approved_draft,provisional_ticket=found).ticket
             outcome=ExecutionOutcome(ExecutionStatus.SUCCEEDED,self._safe_result(ticket),idempotency_key=key)
             return self._terminalize(run,identity,key,"succeeded",outcome,tool)

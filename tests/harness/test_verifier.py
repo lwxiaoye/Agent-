@@ -50,3 +50,9 @@ def test_ticket_time_is_between_approved_draft_and_future_skew(offset,ok):
     if ok: assert call().ticket == ticket
     else:
         with pytest.raises(VerificationFailed): call()
+
+def test_equivalent_instants_with_different_offsets_are_accepted_and_normalized():
+    offset=timezone(timedelta(hours=8)); local=TICKET.created_at.astimezone(offset)
+    provisional=TICKET.model_copy(update={"created_at":local}); readback=TICKET.model_copy(update={"created_at":TICKET.created_at})
+    result=ResultVerifier(clock=lambda:TICKET.created_at).verify_repair_ticket(connector=Connector(readback),scope=SCOPE,approved_draft=DRAFT,provisional_ticket=provisional)
+    assert result.ticket.created_at.tzinfo is timezone.utc

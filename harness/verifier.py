@@ -38,8 +38,7 @@ class ResultVerifier:
         if ticket.created_at != provisional.created_at: raise VerificationFailed("mismatch")
         if ticket.created_at < approved.created_at: raise VerificationFailed("invalid_time")
         try:
-            now=self._clock()
-            if type(now) is not datetime or now.tzinfo is not timezone.utc: raise TypeError
+            now=_aware_utc(self._clock())
             latest=now+self._future_skew
         except Exception: raise VerificationFailed("invalid_clock") from None
         if ticket.created_at > latest: raise VerificationFailed("invalid_time")
@@ -51,8 +50,9 @@ def _strict_draft(value: Any) -> RepairDraft:
         if type(value) is not RepairDraft: raise TypeError
         for item in (value.draft_ref,value.device_ref,value.issue_code,value.summary):
             if type(item) is not str: raise TypeError
-        if type(value.created_at) is not datetime or value.created_at.tzinfo is not timezone.utc: raise TypeError
-        return RepairDraft.model_validate(value.model_dump(mode="python"),strict=True)
+        normalized=_aware_utc(value.created_at)
+        result=RepairDraft.model_validate(value.model_dump(mode="python"),strict=True)
+        return result.model_copy(update={"created_at":normalized})
     except Exception: raise VerificationFailed("invalid_input") from None
 
 
@@ -61,6 +61,14 @@ def _strict_ticket(value: Any, *, code: str = "invalid_input") -> RepairTicket:
         if type(value) is not RepairTicket: raise TypeError
         for item in (value.ticket_id,value.draft_ref,value.device_ref,value.issue_code,value.status):
             if type(item) is not str: raise TypeError
-        if type(value.created_at) is not datetime or value.created_at.tzinfo is not timezone.utc: raise TypeError
-        return RepairTicket.model_validate(value.model_dump(mode="python"),strict=True)
+        normalized=_aware_utc(value.created_at)
+        result=RepairTicket.model_validate(value.model_dump(mode="python"),strict=True)
+        return result.model_copy(update={"created_at":normalized})
     except Exception: raise VerificationFailed(code) from None
+
+
+def _aware_utc(value: Any) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None: raise TypeError
+    normalized=value.astimezone(timezone.utc)
+    if normalized.tzinfo is not timezone.utc: raise TypeError
+    return normalized

@@ -195,6 +195,16 @@ class ApprovalRecord:
 
 
 @dataclass(frozen=True)
+class ApprovalConfirmationRecord:
+    confirmation_id: str
+    proposal_id: str
+    case_id: str
+    tenant_id: str
+    details: Mapping[str, JsonValue]
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class AuditEntry:
     audit_id: str
     case_id: str
@@ -226,9 +236,15 @@ class CaseStore(Protocol):
                         status: str, result: Mapping[str, Any] | None = None,
                         tenant_id: str | None = None) -> ToolRunRecord: ...
     def create_approval(self, case_id: str, *, expected_version: int,
-                        details: Mapping[str, Any], tenant_id: str | None = None) -> ApprovalRecord: ...
+                        details: Mapping[str, Any], tenant_id: str | None = None,
+                        approval_id: str | None = None) -> ApprovalRecord: ...
     def get_approval(self, case_id: str, approval_id: str, *, tenant_id: str | None = None) -> ApprovalRecord: ...
     def list_approvals(self, case_id: str, *, tenant_id: str | None = None) -> list[ApprovalRecord]: ...
+    def append_approval_confirmation(self, case_id: str, proposal_id: str, *, expected_version: int,
+                        details: Mapping[str, Any], tenant_id: str | None = None,
+                        confirmation_id: str | None = None) -> ApprovalConfirmationRecord: ...
+    def get_approval_confirmation(self, case_id: str, confirmation_id: str, *, tenant_id: str | None = None) -> ApprovalConfirmationRecord: ...
+    def list_approval_confirmations(self, case_id: str, *, tenant_id: str | None = None) -> list[ApprovalConfirmationRecord]: ...
     def update_approval(self, case_id: str, approval_id: str, *, expected_version: int,
                         status: str, decision: Mapping[str, Any] | None = None,
                         tenant_id: str | None = None) -> ApprovalRecord: ...
@@ -246,6 +262,7 @@ class InMemoryCaseStore:
         self._events: dict[str, list[CaseEvent]] = {}
         self._tool_runs: dict[str, list[ToolRunRecord]] = {}
         self._approvals: dict[str, list[ApprovalRecord]] = {}
+        self._approval_confirmations: dict[str, list[ApprovalConfirmationRecord]] = {}
         self._audit_entries: dict[str, list[AuditEntry]] = {}
         self._idempotency_keys: set[str] = set()
 
@@ -259,6 +276,7 @@ class InMemoryCaseStore:
             self._events[record.case_id] = []
             self._tool_runs[record.case_id] = []
             self._approvals[record.case_id] = []
+            self._approval_confirmations[record.case_id] = []
             self._audit_entries[record.case_id] = []
             return deepcopy(record)
 
@@ -349,12 +367,14 @@ class InMemoryCaseStore:
             return deepcopy(updated)
 
     def create_approval(self, case_id: str, *, expected_version: int,
-                        details: Mapping[str, Any], tenant_id: str | None = None) -> ApprovalRecord:
+                        details: Mapping[str, Any], tenant_id: str | None = None,
+                        approval_id: str | None = None) -> ApprovalRecord:
         frozen_details = freeze_json_object(details)
         with self._lock:
             case = self._checked_case(case_id, expected_version, tenant_id)
             now = _now()
-            approval_id = self._unique_id(self._approvals[case_id], "approval_id")
+            approval_id = approval_id or self._unique_id(self._approvals[case_id], "approval_id")
+            if not isinstance(approval_id,str) or not approval_id or any(x.approval_id == approval_id for x in self._approvals[case_id]): raise RecordConflict("approval id already exists")
             record = ApprovalRecord(approval_id, case_id, case.tenant_id, "pending",
                                     frozen_details, None, now, now)
             self._approvals[case_id].append(record)
@@ -369,6 +389,30 @@ class InMemoryCaseStore:
         with self._lock:
             self._case(case_id, tenant_id)
             return deepcopy(self._approvals[case_id])
+
+    def append_approval_confirmation(self, case_id: str, proposal_id: str, *, expected_version: int,
+                        details: Mapping[str, Any], tenant_id: str | None = None,
+                        confirmation_id: str | None = None) -> ApprovalConfirmationRecord:
+        frozen=freeze_json_object(details)
+        with self._lock:
+            case=self._checked_case(case_id,expected_version,tenant_id)
+            self._find(self._approvals[case_id],"approval_id",proposal_id)
+            if any(x.proposal_id == proposal_id for x in self._approval_confirmations[case_id]): raise RecordConflict("approval already confirmed")
+            confirmation_id=confirmation_id or str(uuid4())
+            if not isinstance(confirmation_id,str) or not confirmation_id or any(x.confirmation_id == confirmation_id for x in self._approval_confirmations[case_id]): raise RecordConflict("confirmation id already exists")
+            record=ApprovalConfirmationRecord(confirmation_id,proposal_id,case_id,case.tenant_id,frozen,_now())
+            self._approval_confirmations[case_id].append(record)
+            return deepcopy(record)
+
+    def get_approval_confirmation(self, case_id: str, confirmation_id: str, *, tenant_id: str | None = None) -> ApprovalConfirmationRecord:
+        with self._lock:
+            self._case(case_id,tenant_id)
+            return deepcopy(self._find(self._approval_confirmations[case_id],"confirmation_id",confirmation_id))
+
+    def list_approval_confirmations(self, case_id: str, *, tenant_id: str | None = None) -> list[ApprovalConfirmationRecord]:
+        with self._lock:
+            self._case(case_id,tenant_id)
+            return deepcopy(self._approval_confirmations[case_id])
 
     def update_approval(self, case_id: str, approval_id: str, *, expected_version: int,
                         status: str, decision: Mapping[str, Any] | None = None,
