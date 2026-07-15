@@ -1,0 +1,132 @@
+"""Strict connector contracts and immutable support-domain snapshots."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Literal, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+ShortText = Annotated[str, Field(strict=True, min_length=1, max_length=160)]
+Reference = Annotated[
+    str, Field(strict=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+]
+IssueCode = Literal["NO_CHARGE", "SCREEN_DAMAGE", "BATTERY", "OTHER"]
+
+
+class ImmutableSnapshot(BaseModel):
+    """Base for validated snapshots safe to retain in audit records."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class DeviceSnapshot(ImmutableSnapshot):
+    device_ref: Reference
+    serial_number: Annotated[
+        str, Field(strict=True, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9./_-]+$")
+    ]
+    manufacturer: Annotated[str, Field(strict=True, min_length=1, max_length=64)]
+    model: Annotated[str, Field(strict=True, min_length=1, max_length=100)]
+
+
+class WarrantySnapshot(ImmutableSnapshot):
+    device_ref: Reference
+    coverage: Literal["active", "expired", "unknown"]
+    expires_at: datetime | None = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def require_aware_expiry(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("expires_at must be timezone-aware")
+        return value
+
+
+class RepairDraft(ImmutableSnapshot):
+    device_ref: Reference
+    issue_code: IssueCode
+    summary: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def require_aware_created_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("created_at must be timezone-aware")
+        return value
+
+
+class RepairTicket(ImmutableSnapshot):
+    ticket_id: Reference
+    device_ref: Reference
+    issue_code: IssueCode
+    status: Literal["created", "submitted", "in_progress", "closed", "unknown"]
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def require_aware_created_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("created_at must be timezone-aware")
+        return value
+
+
+class KnowledgeHit(ImmutableSnapshot):
+    article_id: Reference
+    title: ShortText
+    snippet: Annotated[str, Field(strict=True, min_length=1, max_length=1000)]
+    score: Annotated[float, Field(strict=True, ge=0.0, le=1.0)]
+
+
+class HandoffReceipt(ImmutableSnapshot):
+    handoff_id: Reference
+    status: Literal["requested", "accepted"]
+    reason_code: Literal["CUSTOMER_REQUEST", "SAFETY", "POLICY", "UNRESOLVED", "OTHER"]
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def require_aware_created_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("created_at must be timezone-aware")
+        return value
+
+
+class ConnectorError(RuntimeError):
+    """Sanitized base error for connector failures."""
+
+
+class NotFound(ConnectorError):
+    pass
+
+
+class PermissionDenied(ConnectorError):
+    pass
+
+
+class ConnectorTimeout(ConnectorError):
+    pass
+
+
+class UncertainWrite(ConnectorError):
+    pass
+
+
+class IdempotencyConflict(UncertainWrite):
+    pass
+
+
+class InvalidConnectorResponse(ConnectorError):
+    pass
+
+
+@runtime_checkable
+class SupportConnector(Protocol):
+    def validate_device(self, *, serial_number: str, customer_ref: str) -> DeviceSnapshot: ...
+    def get_warranty_status(self, *, device_ref: str) -> WarrantySnapshot: ...
+    def draft_repair_ticket(self, *, device_ref: str, issue_code: str) -> RepairDraft: ...
+    def create_repair_ticket(self, *, draft: RepairDraft, idempotency_key: str) -> RepairTicket: ...
+    def get_repair_ticket(self, *, ticket_id: str) -> RepairTicket: ...
+    def search_knowledge(self, *, query: str, limit: int = 5) -> tuple[KnowledgeHit, ...]: ...
+    def request_human_handoff(self, *, reason_code: str, summary: str) -> HandoffReceipt: ...
