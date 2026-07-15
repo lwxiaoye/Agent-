@@ -15,6 +15,8 @@ from connectors.base import RepairDraft
 from harness.context import strict_json_snapshot
 from harness.store import FrozenJsonMapping, freeze_json_object, thaw_json
 
+MAX_APPROVAL_TTL = timedelta(hours=24)
+
 
 class ApprovalInvalid(ValueError):
     def __init__(self, code: str):
@@ -62,9 +64,26 @@ def _version(value: Any) -> int:
 
 
 def _utc(value: datetime) -> datetime:
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+    if type(value) is not datetime or value.tzinfo is not timezone.utc:
         raise ApprovalInvalid("invalid_clock")
-    return value.astimezone(timezone.utc)
+    return value
+
+
+def _proposal_times(created_at: Any, expires_at: Any) -> tuple[datetime,datetime]:
+    try:
+        created=_utc(created_at); expires=_utc(expires_at)
+        duration=expires-created
+        if type(duration) is not timedelta or not timedelta(0) < duration <= MAX_APPROVAL_TTL:
+            raise ApprovalInvalid("invalid_ttl")
+        return created,expires
+    except ApprovalInvalid: raise
+    except Exception: raise ApprovalInvalid("invalid_clock") from None
+
+
+def _confirmation_time(value: Any, *, created_at: datetime, expires_at: datetime) -> datetime:
+    confirmed=_utc(value)
+    if confirmed < created_at or confirmed > expires_at: raise ApprovalInvalid("invalid_clock")
+    return confirmed
 
 
 def _arguments(value: Mapping[str, Any]) -> tuple[FrozenJsonMapping, str]:
@@ -117,7 +136,7 @@ class ApprovalService:
                 ttl: timedelta = timedelta(minutes=15)) -> ApprovalProposal:
         case_id = _required_text(case_id); tool_name = _required_text(tool_name); tool_version=_required_text(tool_version)
         case_version=_version(case_version)
-        if not isinstance(ttl, timedelta) or not timedelta(seconds=0) < ttl <= timedelta(hours=24): raise ApprovalInvalid("invalid_ttl")
+        if type(ttl) is not timedelta or not timedelta(0) < ttl <= MAX_APPROVAL_TTL: raise ApprovalInvalid("invalid_ttl")
         now = _utc(self._clock()); expires = now + ttl
         frozen, argument_digest = _arguments(arguments)
         draft,draft_digest=_draft(approved_draft)
@@ -151,9 +170,10 @@ class ApprovalService:
         try:
             if (type(p) is not ApprovalProposal or type(p.proposal_id) is not str or type(p.case_id) is not str
                     or type(p.case_version) is not int or type(p.tool_name) is not str or type(p.tool_version) is not str): return False
+            created_at,expires_at=_proposal_times(p.created_at,p.expires_at)
             _, digest = _arguments(thaw_json(p.arguments))
             _,draft_digest=_draft(p.approved_draft)
-            payload={"proposal_id":p.proposal_id,"case_id":p.case_id,"case_version":p.case_version,"tool_name":p.tool_name,"tool_version":p.tool_version,"argument_digest":p.argument_digest,"arguments":thaw_json(p.arguments),"approved_draft_digest":p.approved_draft_digest,"created_at":p.created_at.isoformat(),"expires_at":p.expires_at.isoformat()}
+            payload={"proposal_id":p.proposal_id,"case_id":p.case_id,"case_version":p.case_version,"tool_name":p.tool_name,"tool_version":p.tool_version,"argument_digest":p.argument_digest,"arguments":thaw_json(p.arguments),"approved_draft_digest":p.approved_draft_digest,"created_at":created_at.isoformat(),"expires_at":expires_at.isoformat()}
             valid_draft_digest = (p.approved_draft_digest is None and draft_digest is None) or (
                 type(p.approved_draft_digest) is str and type(draft_digest) is str
                 and hmac.compare_digest(draft_digest,p.approved_draft_digest))
@@ -178,7 +198,8 @@ class ApprovalService:
             p=confirmation.proposal
             if type(p) is not ApprovalProposal or type(p.proposal_id) is not str: raise ApprovalInvalid("not_issued")
             if self._proposals.get(p.proposal_id) is not p or not self._valid_proposal(p): raise ApprovalInvalid("not_issued")
-            expected=self._sign({"proposal_digest":p.proposal_digest,"approver_id":confirmation.approver_id,"confirmed_at":confirmation.confirmed_at.isoformat(),"confirmation_id":confirmation.confirmation_id})
+            confirmed_at=_confirmation_time(confirmation.confirmed_at,created_at=p.created_at,expires_at=p.expires_at)
+            expected=self._sign({"proposal_digest":p.proposal_digest,"approver_id":confirmation.approver_id,"confirmed_at":confirmed_at.isoformat(),"confirmation_id":confirmation.confirmation_id})
             if not hmac.compare_digest(expected,confirmation.approval_digest): raise ApprovalInvalid("forged")
             now=_utc(self._clock())
             if now < p.created_at or now < confirmation.confirmed_at: raise ApprovalInvalid("clock_invalid")

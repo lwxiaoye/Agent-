@@ -93,3 +93,75 @@ def test_bool_case_version_and_other_tool_version_or_draft_are_rejected():
     other=APPROVED_DRAFT.model_copy(update={"device_ref":"DEV-2"})
     for version,draft in [("2.0.0",APPROVED_DRAFT),("1.0.0",other)]:
         with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="create_repair_ticket",tool_version=version,arguments={"draft_ref":"D-1"},approved_draft=draft,approver_id="a")
+
+class TimeSpoof:
+    def __init__(self): self.called=False
+    def isoformat(self): self.called=True; raise AssertionError("isoformat called")
+    def __lt__(self,other): self.called=True; raise AssertionError("comparison called")
+    def __ge__(self,other): self.called=True; raise AssertionError("comparison called")
+
+@pytest.mark.parametrize("field",["created_at","expires_at"])
+def test_proposal_time_object_spoof_is_rejected_before_method_or_comparison(field):
+    s=ApprovalService(); p=propose(s); spoof=TimeSpoof(); object.__setattr__(p,field,spoof)
+    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a")
+    assert spoof.called is False
+
+def test_confirmation_time_object_spoof_is_rejected_before_isoformat():
+    s=ApprovalService(); p=propose(s); c=s.confirm(p,approver_id="a"); spoof=TimeSpoof(); object.__setattr__(c,"confirmed_at",spoof)
+    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    assert spoof.called is False
+
+@pytest.mark.parametrize("bad_now",[
+    TimeSpoof(), datetime(2026,1,1), datetime(2026,1,1,tzinfo=timezone(timedelta(hours=8)))
+])
+def test_clock_must_return_exact_utc_datetime(bad_now):
+    with pytest.raises(ApprovalInvalid): propose(ApprovalService(clock=lambda:bad_now))
+
+def test_datetime_and_timedelta_subclasses_are_rejected():
+    class DateSubclass(datetime): pass
+    class DeltaSubclass(timedelta): pass
+    bad=DateSubclass(2026,1,1,tzinfo=timezone.utc)
+    with pytest.raises(ApprovalInvalid): propose(ApprovalService(clock=lambda:bad))
+    with pytest.raises(ApprovalInvalid): propose(ApprovalService(),ttl=DeltaSubclass(seconds=1))
+
+@pytest.mark.parametrize("delta",[timedelta(0),timedelta(microseconds=-1),timedelta(hours=24,microseconds=1)])
+def test_constructor_ttl_must_be_positive_and_bounded(delta):
+    with pytest.raises(ApprovalInvalid): propose(ApprovalService(),ttl=delta)
+
+@pytest.mark.parametrize("created_delta,expiry_delta",[(timedelta(),timedelta()),(timedelta(),timedelta(hours=25)),(timedelta(seconds=2),timedelta(seconds=1))])
+def test_mutated_proposal_time_order_and_ttl_are_rejected(created_delta,expiry_delta):
+    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s)
+    object.__setattr__(p,"created_at",clock.now+created_delta); object.__setattr__(p,"expires_at",clock.now+expiry_delta)
+    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a")
+
+@pytest.mark.parametrize("confirmed_delta",[timedelta(microseconds=-1),timedelta(minutes=16)])
+def test_confirmation_time_must_be_inside_proposal_interval(confirmed_delta):
+    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s); c=s.confirm(p,approver_id="a")
+    object.__setattr__(c,"confirmed_at",p.created_at+confirmed_delta)
+    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+
+class DateTimeSubclass(datetime): pass
+
+@pytest.mark.parametrize("field,bad",[
+    ("created_at",datetime(2026,1,1)),
+    ("expires_at",datetime(2026,1,2,tzinfo=timezone(timedelta(hours=8)))),
+    ("created_at",DateTimeSubclass(2026,1,1,tzinfo=timezone.utc)),
+])
+def test_each_proposal_time_requires_exact_utc_datetime(field,bad):
+    s=ApprovalService(); p=propose(s); object.__setattr__(p,field,bad)
+    with pytest.raises(ApprovalInvalid): s.confirm(p,approver_id="a")
+
+@pytest.mark.parametrize("bad",[
+    datetime(2026,1,1),
+    datetime(2026,1,1,tzinfo=timezone(timedelta(hours=8))),
+    DateTimeSubclass(2026,1,1,tzinfo=timezone.utc),
+])
+def test_confirmation_requires_exact_utc_datetime(bad):
+    s=ApprovalService(); p=propose(s); c=s.confirm(p,approver_id="a"); object.__setattr__(c,"confirmed_at",bad)
+    with pytest.raises(ApprovalInvalid): s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+
+def test_maximum_ttl_is_accepted_but_expiry_boundary_is_not():
+    clock=Clock(); s=ApprovalService(clock=clock); p=propose(s,ttl=timedelta(hours=24)); c=s.confirm(p,approver_id="a")
+    clock.now=p.expires_at
+    with pytest.raises(ApprovalInvalid) as error: s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+    assert error.value.code == "expired"
