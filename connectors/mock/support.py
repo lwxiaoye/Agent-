@@ -15,6 +15,7 @@ from connectors.base import (
     DeviceSnapshot,
     HandoffReceipt,
     IdempotencyConflict,
+    InvalidConnectorResponse,
     KnowledgeHit,
     NotFound,
     PermissionDenied,
@@ -75,6 +76,7 @@ class MockSupportConnector:
         self._drafts_by_ref: dict[str, RepairDraft] = {}
         self._draft_owners: dict[str, tuple[str, str]] = {}
         self._uncertain_reported: set[tuple[str, str, str]] = set()
+        self._write_states: dict[tuple[str, str, str], str] = {}
 
     @staticmethod
     def _scope_key(scope: SupportScope) -> tuple[str, str]:
@@ -120,17 +122,31 @@ class MockSupportConnector:
         }
         try:
             scope_key = self._scope_key(scope)
-            draft_digest = hashlib.sha256(
-                ("\n".join((*scope_key, device_ref, issue_code))).encode()
-            ).hexdigest()
+            created_at = self._clock()
+            summary = summaries[issue_code]
+            canonical = json.dumps(
+                {
+                    "scope": scope.model_dump(mode="json"),
+                    "device_ref": device_ref,
+                    "issue_code": issue_code,
+                    "summary": summary,
+                    "created_at": created_at.isoformat(),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            draft_digest = hashlib.sha256(canonical.encode()).hexdigest()
             draft = RepairDraft(
                 draft_ref=f"D-{draft_digest[:20]}",
                 device_ref=device_ref,
                 issue_code=issue_code,
-                summary=summaries[issue_code],
-                created_at=self._clock(),
+                summary=summary,
+                created_at=created_at,
             )
             with self._lock:
+                existing = self._drafts_by_ref.get(draft.draft_ref)
+                if existing is not None and existing != draft:
+                    raise InvalidConnectorResponse("repair draft reference conflict")
                 self._drafts_by_ref[draft.draft_ref] = draft
                 self._draft_owners[draft.draft_ref] = scope_key
             return draft.model_copy(deep=True)
@@ -161,6 +177,8 @@ class MockSupportConnector:
                 existing_digest, ticket = existing
                 if existing_digest != digest:
                     raise IdempotencyConflict("idempotency key payload conflict")
+                if self._write_states.get(scoped_idempotency_key) == "uncertain":
+                    raise UncertainWrite("write outcome is uncertain; lookup required")
                 return ticket.model_copy(deep=True)
             if self._failure_modes.get("create_repair_ticket") == "timeout":
                 raise ConnectorTimeout("connector timed out")
@@ -182,7 +200,9 @@ class MockSupportConnector:
                 and scoped_idempotency_key not in self._uncertain_reported
             ):
                 self._uncertain_reported.add(scoped_idempotency_key)
-                raise UncertainWrite("write outcome is uncertain; retry by idempotency key")
+                self._write_states[scoped_idempotency_key] = "uncertain"
+                raise UncertainWrite("write outcome is uncertain; lookup required")
+            self._write_states[scoped_idempotency_key] = "succeeded"
             return ticket.model_copy(deep=True)
 
     def get_repair_ticket_by_idempotency_key(
@@ -198,7 +218,11 @@ class MockSupportConnector:
         scoped_key = (*self._scope_key(scope), idempotency_key)
         with self._lock:
             found = self._tickets_by_key.get(scoped_key)
-            return None if found is None else found[1].model_copy(deep=True)
+            if found is None:
+                self._write_states[scoped_key] = "absent"
+                return None
+            self._write_states[scoped_key] = "succeeded"
+            return found[1].model_copy(deep=True)
 
     def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
         self._fail_read("get_repair_ticket")

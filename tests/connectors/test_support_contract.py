@@ -97,6 +97,24 @@ def test_mock_samples_and_knowledge_order_are_deterministic():
     )
 
 
+def test_mock_draft_ref_binds_complete_immutable_snapshot():
+    current = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+    connector = MockSupportConnector(clock=lambda: current[0])
+    device = connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    first = connector.draft_repair_ticket(
+        scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
+    )
+    repeated = connector.draft_repair_ticket(
+        scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
+    )
+    assert repeated.draft_ref == first.draft_ref
+    current[0] = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    changed = connector.draft_repair_ticket(
+        scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
+    )
+    assert changed.draft_ref != first.draft_ref
+
+
 def test_mock_idempotency_conflict_and_concurrent_deduplication():
     connector = MockSupportConnector()
     device = connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
@@ -241,7 +259,6 @@ def vendor_contract_responses():
         FakeResponse({"device_ref": "dev-apl", "coverage": "active", "expires_at": "2027-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/warranties?device_ref=dev-apl"),
         FakeResponse({"draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "summary": "No charge", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
         FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
-        FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
         FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup"),
         FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets?ticket_id=R-1"),
         FakeResponse([{"article_id": "kb-1", "title": "Battery", "snippet": "Charge it", "score": 0.9}], url="https://support.vendor.test/v1/knowledge?query=battery&limit=2"),
@@ -384,6 +401,163 @@ def test_vendor_idempotency_lookup_transport_failure_is_uncertain():
         )
     assert captured.value.__cause__ is None
     assert response.closed
+
+
+def test_vendor_rejects_reused_draft_ref_with_different_snapshot():
+    now = "2026-01-01T00:00:00Z"
+    responses = [
+        FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "first", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "changed", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+    ]
+    session = FakeSession(responses)
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test",
+        token="secret", session=session,
+    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+    with pytest.raises(InvalidConnectorResponse):
+        connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+    assert responses[-1].closed
+
+
+def _vendor_ready_for_create(create_responses, *, max_response_bytes=1_000_000):
+    now = "2026-01-01T00:00:00Z"
+    setup = [
+        FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "ok", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+    ]
+    session = FakeSession(setup + list(create_responses))
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test",
+        token="secret", session=session, max_response_bytes=max_response_bytes,
+    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    draft = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+    return connector, draft, session
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse({}, raw_content=b"not-json", url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({}, url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({"ticket_id": "R-1", "draft_ref": "OTHER", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({}, raw_content=b"x" * 1025, url="https://support.vendor.test/v1/repair-tickets"),
+    ],
+)
+def test_vendor_classifies_post_send_2xx_failures_as_uncertain(response):
+    connector, draft, _ = _vendor_ready_for_create([response], max_response_bytes=1024)
+    with pytest.raises(UncertainWrite) as captured:
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert captured.value.__cause__ is None
+    assert response.closed
+
+
+def test_vendor_keeps_deterministic_403_as_permission_denied():
+    response = FakeResponse({}, status=403, url="https://support.vendor.test/v1/repair-tickets")
+    connector, draft, _ = _vendor_ready_for_create([response])
+    with pytest.raises(PermissionDenied) as captured:
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert captured.value.__cause__ is None
+
+
+def test_vendor_success_is_cached_and_concurrent_same_key_sends_once():
+    response = FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/repair-tickets")
+    connector, draft, session = _vendor_ready_for_create([response])
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tickets = list(pool.map(lambda _: connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key"), range(16)))
+    assert {ticket.ticket_id for ticket in tickets} == {"R-1"}
+    assert len(session.calls) == 3
+
+
+def test_vendor_uncertain_create_requires_lookup_before_resend():
+    invalid = FakeResponse({}, raw_content=b"not-json", url="https://support.vendor.test/v1/repair-tickets")
+    lookup = FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")
+    connector, draft, session = _vendor_ready_for_create([invalid, lookup])
+    with pytest.raises(UncertainWrite):
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    calls = len(session.calls)
+    with pytest.raises(UncertainWrite):
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert len(session.calls) == calls
+    recovered = connector.get_repair_ticket_by_idempotency_key(scope=SCOPE_1, idempotency_key="key")
+    assert recovered is not None
+    assert connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key") == recovered
+    assert len(session.calls) == calls + 1
+
+
+def test_vendor_post_send_stream_failure_is_uncertain_and_sanitized():
+    class BrokenCreateResponse(FakeResponse):
+        def iter_content(self, chunk_size):
+            del chunk_size
+            raise RuntimeError("PRIVATE-STREAM-MARKER")
+            yield b""  # pragma: no cover
+
+    response = BrokenCreateResponse({}, url="https://support.vendor.test/v1/repair-tickets")
+    connector, draft, _ = _vendor_ready_for_create([response])
+    with pytest.raises(UncertainWrite) as captured:
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert captured.value.__cause__ is None
+    assert "PRIVATE-STREAM-MARKER" not in "".join(traceback.format_exception(captured.value))
+    assert response.closed
+
+
+def test_vendor_same_key_different_trusted_draft_conflicts_without_network():
+    now = "2026-01-01T00:00:00Z"
+    responses = [
+        FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "one", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"draft_ref": "D-2", "device_ref": "d", "issue_code": "SCREEN_DAMAGE", "summary": "two", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+    ]
+    session = FakeSession(responses)
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test",
+        token="secret", session=session,
+    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    first = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+    second = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="SCREEN_DAMAGE")
+    connector.create_repair_ticket(scope=SCOPE_1, draft_ref=first.draft_ref, idempotency_key="same-key")
+    calls = len(session.calls)
+    with pytest.raises(IdempotencyConflict):
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=second.draft_ref, idempotency_key="same-key")
+    assert len(session.calls) == calls
+
+
+def test_vendor_lookup_none_allows_one_explicit_retry():
+    invalid = FakeResponse({}, raw_content=b"not-json", url="https://support.vendor.test/v1/repair-tickets")
+    absent = FakeResponse({"found": False}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")
+    success = FakeResponse({"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/repair-tickets")
+    connector, draft, session = _vendor_ready_for_create([invalid, absent, success])
+    with pytest.raises(UncertainWrite):
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert connector.get_repair_ticket_by_idempotency_key(scope=SCOPE_1, idempotency_key="key") is None
+    ticket = connector.create_repair_ticket(scope=SCOPE_1, draft_ref=draft.draft_ref, idempotency_key="key")
+    assert ticket.ticket_id == "R-1"
+    assert len(session.calls) == 5
+
+
+def test_vendor_does_not_overwrite_ticket_identity_across_scopes():
+    now = "2026-01-01T00:00:00Z"
+    responses = [
+        FakeResponse({"device_ref": "d1", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "d1", "issue_code": "NO_CHARGE", "summary": "one", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"ticket_id": "R-SHARED", "draft_ref": "D-1", "device_ref": "d1", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({"device_ref": "d2", "serial_number": "LEN-0001", "manufacturer": "Lenovo", "model": "Y"}),
+        FakeResponse({"draft_ref": "D-2", "device_ref": "d2", "issue_code": "NO_CHARGE", "summary": "two", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"ticket_id": "R-SHARED", "draft_ref": "D-2", "device_ref": "d2", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+    ]
+    connector = _vendor_with(responses)
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    first = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d1", issue_code="NO_CHARGE")
+    connector.create_repair_ticket(scope=SCOPE_1, draft_ref=first.draft_ref, idempotency_key="key")
+    connector.validate_device(scope=SCOPE_2, serial_number="LEN-0001")
+    second = connector.draft_repair_ticket(scope=SCOPE_2, device_ref="d2", issue_code="NO_CHARGE")
+    with pytest.raises(UncertainWrite):
+        connector.create_repair_ticket(scope=SCOPE_2, draft_ref=second.draft_ref, idempotency_key="key")
 
 
 @pytest.mark.parametrize(
