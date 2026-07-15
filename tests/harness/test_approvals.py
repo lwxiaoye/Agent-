@@ -211,3 +211,23 @@ def test_persisted_approval_tenant_is_bound_across_all_operations():
         lambda:second.assert_valid(confirmation,case_id=case.case_id,tenant_id="tenant-b",case_version=0,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a"),
     ):
         with pytest.raises(ApprovalInvalid): operation()
+
+@pytest.mark.parametrize("bad",[object(),b"0"*64,EvilStr("0"*64),"g"*64,"0"*63])
+def test_persistent_digest_spoofs_raise_typed_approval_errors(bad):
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); service=ApprovalService(store=store,secret=b"d"*32)
+    proposal=service.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    object.__setattr__(proposal,"proposal_digest",bad)
+    with pytest.raises(ApprovalInvalid): service.confirm(proposal,approver_id="a",tenant_id="t")
+
+def test_persistent_confirmation_digest_spoof_is_typed():
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); service=ApprovalService(store=store,secret=b"d"*32)
+    p=service.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={}); c=service.confirm(p,approver_id="a",tenant_id="t")
+    object.__setattr__(c,"approval_digest",object())
+    with pytest.raises(ApprovalInvalid): service.assert_valid(c,case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+
+def test_persistent_history_merges_events_in_global_time_order():
+    clock=Clock(); store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); service=ApprovalService(store=store,secret=b"h"*32,clock=clock)
+    p1=service.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={"n":1})
+    clock.now+=timedelta(seconds=1); p2=service.propose(case_id=case.case_id,tenant_id="t",case_version=0,tool_name="write",tool_version="1.0.0",arguments={"n":2})
+    clock.now+=timedelta(seconds=1); c1=service.confirm(p1,approver_id="a",tenant_id="t")
+    assert [getattr(x,"proposal_id",getattr(x,"confirmation_id",None)) for x in service.list_history(case_id=case.case_id,tenant_id="t")]==[p1.proposal_id,p2.proposal_id,c1.confirmation_id]

@@ -65,6 +65,12 @@ def _version(value: Any) -> int:
     return value
 
 
+def _require_digest(value: Any, code: str) -> str:
+    if type(value) is not str or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+        raise ApprovalInvalid(code)
+    return value
+
+
 def _utc(value: datetime) -> datetime:
     if type(value) is not datetime or value.tzinfo is not timezone.utc:
         raise ApprovalInvalid("invalid_clock")
@@ -134,13 +140,19 @@ class ApprovalService:
             events=[]
             try: records=self._store.list_approvals(case_id,tenant_id=tenant_id)
             except Exception: raise ApprovalInvalid("tenant_mismatch") from None
-            for record in records:
-                proposal=self._proposal_from_record(record); events.append(proposal)
-                for confirmation in self._store.list_approval_confirmations(case_id,tenant_id=tenant_id):
-                    if confirmation.proposal_id != record.approval_id: continue
-                    decision=thaw_json(confirmation.details)
-                    events.append(ApprovalConfirmation(confirmation.confirmation_id,proposal,decision["approver_id"],datetime.fromisoformat(decision["confirmed_at"]),decision["approval_digest"]))
-            return tuple(events)
+            proposals={}
+            for index,record in enumerate(records):
+                proposal=self._proposal_from_record(record); proposals[record.approval_id]=proposal
+                events.append((proposal.created_at,0,index,proposal))
+            try: confirmations=self._store.list_approval_confirmations(case_id,tenant_id=tenant_id)
+            except Exception: raise ApprovalInvalid("tenant_mismatch") from None
+            for index,record in enumerate(confirmations):
+                proposal=proposals.get(record.proposal_id)
+                if proposal is None: raise ApprovalInvalid("persistence_corrupt")
+                confirmation=self._confirmation_from_record(record,proposal)
+                events.append((confirmation.confirmed_at,1,index,confirmation))
+            events.sort(key=lambda item:(item[0],item[1],item[2]))
+            return tuple(item[3] for item in events)
         return self.history
 
     def _sign(self, payload: Mapping[str, Any]) -> str:
@@ -186,7 +198,9 @@ class ApprovalService:
                     record=self._store.get_approval(proposal.case_id,proposal.proposal_id,tenant_id=proposal.tenant_id)
                     issued=self._proposal_from_record(record)
                 except Exception: raise ApprovalInvalid("not_issued") from None
-                if not hmac.compare_digest(issued.proposal_digest,proposal.proposal_digest): raise ApprovalInvalid("not_issued")
+                issued_digest=_require_digest(issued.proposal_digest,"not_issued")
+                supplied_digest=_require_digest(proposal.proposal_digest,"not_issued")
+                if not hmac.compare_digest(issued_digest,supplied_digest): raise ApprovalInvalid("not_issued")
                 proposal=issued
             else:
                 issued = self._proposals.get(proposal.proposal_id)
@@ -221,7 +235,7 @@ class ApprovalService:
             valid_draft_digest = (p.approved_draft_digest is None and draft_digest is None) or (
                 type(p.approved_draft_digest) is str and type(draft_digest) is str
                 and hmac.compare_digest(draft_digest,p.approved_draft_digest))
-            return (type(p.argument_digest) is str and type(p.proposal_digest) is str
+            return (type(p.argument_digest) is str and _require_digest(p.proposal_digest,"not_issued")
                     and hmac.compare_digest(digest,p.argument_digest)
                     and valid_draft_digest
                     and hmac.compare_digest(self._sign(payload),p.proposal_digest))
@@ -238,13 +252,16 @@ class ApprovalService:
             if self._store is not None:
                 try: issued=self.load_confirmation(case_id=case_id,confirmation_id=confirmation.confirmation_id,tenant_id=tenant_id)
                 except ApprovalInvalid: raise
-                if not hmac.compare_digest(issued.approval_digest,confirmation.approval_digest): raise ApprovalInvalid("not_issued")
+                issued_digest=_require_digest(issued.approval_digest,"not_issued")
+                supplied_digest=_require_digest(confirmation.approval_digest,"not_issued")
+                if not hmac.compare_digest(issued_digest,supplied_digest): raise ApprovalInvalid("not_issued")
                 confirmation=issued
             else:
                 issued=self._confirmations.get(confirmation.confirmation_id)
                 if issued is not confirmation: raise ApprovalInvalid("not_issued")
-            if (type(confirmation.approver_id) is not str or type(confirmation.approval_digest) is not str
+            if (type(confirmation.approver_id) is not str
                     or type(confirmation.confirmed_at) is not datetime): raise ApprovalInvalid("forged")
+            _require_digest(confirmation.approval_digest,"forged")
             p=confirmation.proposal
             if type(p) is not ApprovalProposal or type(p.proposal_id) is not str: raise ApprovalInvalid("not_issued")
             if ((self._store is None and self._proposals.get(p.proposal_id) is not p)
@@ -285,9 +302,20 @@ class ApprovalService:
             if decision.get("confirmation_id") == confirmation_id:
                 record=self._store.get_approval(case_id,confirmation.proposal_id,tenant_id=tenant_id)
                 proposal=self._proposal_from_record(record)
-                confirmed=datetime.fromisoformat(decision["confirmed_at"])
-                result=ApprovalConfirmation(confirmation_id,proposal,decision["approver_id"],confirmed,decision["approval_digest"])
-                return result
+                return self._confirmation_from_record(confirmation,proposal)
         except ApprovalInvalid: raise
         except Exception: raise ApprovalInvalid("tenant_mismatch") from None
         raise ApprovalInvalid("not_issued")
+
+    def _confirmation_from_record(self, record: Any, proposal: ApprovalProposal) -> ApprovalConfirmation:
+        try:
+            decision=thaw_json(record.details)
+            if decision["confirmation_id"] != record.confirmation_id or type(decision["approver_id"]) is not str: raise ValueError
+            digest=_require_digest(decision["approval_digest"],"persistence_corrupt")
+            confirmed=datetime.fromisoformat(decision["confirmed_at"])
+            confirmed=_confirmation_time(confirmed,created_at=proposal.created_at,expires_at=proposal.expires_at)
+            expected=self._sign({"proposal_digest":proposal.proposal_digest,"approver_id":decision["approver_id"],"confirmed_at":confirmed.isoformat(),"confirmation_id":record.confirmation_id})
+            if not hmac.compare_digest(expected,digest): raise ValueError
+            return ApprovalConfirmation(record.confirmation_id,proposal,decision["approver_id"],confirmed,digest)
+        except ApprovalInvalid: raise
+        except Exception: raise ApprovalInvalid("persistence_corrupt") from None
