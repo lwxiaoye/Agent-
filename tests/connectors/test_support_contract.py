@@ -603,3 +603,37 @@ def test_vendor_normalizes_valid_numeric_timeouts(
     )
     connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
     assert session.calls[0]["timeout"] == expected
+
+
+@pytest.mark.parametrize("field", ["connect_timeout", "read_timeout"])
+@pytest.mark.parametrize(
+    "value", [10**10000, 300.0001], ids=["huge-int", "above-maximum"]
+)
+def test_vendor_rejects_overflowing_or_excessive_timeouts(field, value):
+    with pytest.raises(ValueError, match="transport limits") as captured:
+        VendorSupportConnector(
+            base_url="https://support.vendor.test",
+            allowed_host="support.vendor.test",
+            token="secret",
+            session=FakeSession([]),
+            **{field: value},
+        )
+    assert captured.value.__cause__ is None
+
+
+@pytest.mark.parametrize("field", ["connect_timeout", "read_timeout"])
+def test_vendor_accepts_timeout_upper_boundary(field):
+    response = FakeResponse(
+        {"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}
+    )
+    session = FakeSession([response])
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=session,
+        **{field: 300},
+    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    expected = (300.0, 5.0) if field == "connect_timeout" else (2.0, 300.0)
+    assert session.calls[0]["timeout"] == expected

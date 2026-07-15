@@ -35,6 +35,7 @@ _MAX_JSON_DEPTH = 20
 _MAX_JSON_NODES = 2_000
 _MAX_JSON_STRING = 10_000
 _MAX_JSON_INTEGER_DIGITS = 64
+_MAX_TIMEOUT_SECONDS = 300.0
 
 
 def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -114,6 +115,22 @@ def _require_text_inputs(*values: Any) -> None:
         _validate_transport_input(value)
 
 
+def _normalize_timeout(value: Any) -> float:
+    if isinstance(value, bool) or type(value) not in (int, float):
+        raise ValueError("invalid vendor transport limits") from None
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError("invalid vendor transport limits") from None
+    if (
+        not math.isfinite(normalized)
+        or normalized <= 0
+        or normalized > _MAX_TIMEOUT_SECONDS
+    ):
+        raise ValueError("invalid vendor transport limits") from None
+    return normalized
+
+
 class VendorSupportConnector:
     _PATHS = {
         "validate_device": "/v1/devices/validate",
@@ -172,17 +189,12 @@ class VendorSupportConnector:
             token.encode("utf-8", errors="strict")
         except UnicodeError:
             raise ValueError("invalid vendor credential") from None
-        valid_timeout_values = all(
-            type(value) in (int, float)
-            and math.isfinite(value)
-            and value > 0
-            for value in (connect_timeout, read_timeout)
-        )
+        normalized_connect_timeout = _normalize_timeout(connect_timeout)
+        normalized_read_timeout = _normalize_timeout(read_timeout)
         if (
             not isinstance(max_response_bytes, int)
             or isinstance(max_response_bytes, bool)
             or max_response_bytes <= 0
-            or not valid_timeout_values
         ):
             raise ValueError("invalid vendor transport limits")
         self._base_url = f"https://{allowed_host}" + (
@@ -190,7 +202,7 @@ class VendorSupportConnector:
         )
         self._token = token
         self._session = session if session is not None else requests.Session()
-        self._timeout = (float(connect_timeout), float(read_timeout))
+        self._timeout = (normalized_connect_timeout, normalized_read_timeout)
         self._max_response_bytes = max_response_bytes
         self._lock = RLock()
         self._device_owners: dict[str, tuple[str, str]] = {}
