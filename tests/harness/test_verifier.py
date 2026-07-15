@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import pytest
 from connectors.base import NotFound, RepairDraft, RepairTicket, SupportScope
 from harness.verifier import ResultVerifier, VerificationFailed
@@ -42,3 +42,11 @@ def test_provisional_must_match_full_approved_draft(field,value):
 def test_readback_must_exactly_match_provisional_even_when_valid(field,value):
     readback=TICKET.model_copy(update={field:value})
     with pytest.raises(VerificationFailed): ResultVerifier().verify_repair_ticket(connector=Connector(readback),scope=SCOPE,approved_draft=DRAFT,provisional_ticket=TICKET)
+
+@pytest.mark.parametrize("offset,ok",[(timedelta(microseconds=-1),False),(timedelta(minutes=5),True),(timedelta(minutes=5,microseconds=1),False)])
+def test_ticket_time_is_between_approved_draft_and_future_skew(offset,ok):
+    now=DRAFT.created_at; ticket=TICKET.model_copy(update={"created_at":now+offset}); connector=Connector(ticket)
+    call=lambda:ResultVerifier(clock=lambda:now).verify_repair_ticket(connector=connector,scope=SCOPE,approved_draft=DRAFT,provisional_ticket=ticket)
+    if ok: assert call().ticket == ticket
+    else:
+        with pytest.raises(VerificationFailed): call()

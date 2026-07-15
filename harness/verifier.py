@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 import hmac
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from connectors.base import ConnectorTimeout, NotFound, RepairDraft, RepairTicket, SupportScope
 
 class VerificationFailed(RuntimeError):
@@ -14,6 +14,10 @@ class VerifiedResult:
     ticket: RepairTicket
 
 class ResultVerifier:
+    def __init__(self, *, clock: Any | None = None, future_skew: timedelta = timedelta(minutes=5)):
+        if type(future_skew) is not timedelta or future_skew < timedelta(0): raise ValueError("invalid future skew")
+        self._clock=clock or (lambda:datetime.now(timezone.utc)); self._future_skew=future_skew
+
     def verify_repair_ticket(self, *, connector: Any, scope: SupportScope, approved_draft: RepairDraft, provisional_ticket: RepairTicket) -> VerifiedResult:
         if type(scope) is not SupportScope or type(approved_draft) is not RepairDraft or type(provisional_ticket) is not RepairTicket: raise VerificationFailed("invalid_input")
         approved=_strict_draft(approved_draft); provisional=_strict_ticket(provisional_ticket)
@@ -32,6 +36,13 @@ class ResultVerifier:
                            (ticket.status,provisional.status)):
             if not hmac.compare_digest(left,right): raise VerificationFailed("mismatch")
         if ticket.created_at != provisional.created_at: raise VerificationFailed("mismatch")
+        if ticket.created_at < approved.created_at: raise VerificationFailed("invalid_time")
+        try:
+            now=self._clock()
+            if type(now) is not datetime or now.tzinfo is not timezone.utc: raise TypeError
+            latest=now+self._future_skew
+        except Exception: raise VerificationFailed("invalid_clock") from None
+        if ticket.created_at > latest: raise VerificationFailed("invalid_time")
         return VerifiedResult(ticket)
 
 
@@ -40,7 +51,7 @@ def _strict_draft(value: Any) -> RepairDraft:
         if type(value) is not RepairDraft: raise TypeError
         for item in (value.draft_ref,value.device_ref,value.issue_code,value.summary):
             if type(item) is not str: raise TypeError
-        if type(value.created_at) is not datetime or value.created_at.tzinfo is None or value.created_at.utcoffset() is None: raise TypeError
+        if type(value.created_at) is not datetime or value.created_at.tzinfo is not timezone.utc: raise TypeError
         return RepairDraft.model_validate(value.model_dump(mode="python"),strict=True)
     except Exception: raise VerificationFailed("invalid_input") from None
 
@@ -50,6 +61,6 @@ def _strict_ticket(value: Any, *, code: str = "invalid_input") -> RepairTicket:
         if type(value) is not RepairTicket: raise TypeError
         for item in (value.ticket_id,value.draft_ref,value.device_ref,value.issue_code,value.status):
             if type(item) is not str: raise TypeError
-        if type(value.created_at) is not datetime or value.created_at.tzinfo is None or value.created_at.utcoffset() is None: raise TypeError
+        if type(value.created_at) is not datetime or value.created_at.tzinfo is not timezone.utc: raise TypeError
         return RepairTicket.model_validate(value.model_dump(mode="python"),strict=True)
     except Exception: raise VerificationFailed(code) from None

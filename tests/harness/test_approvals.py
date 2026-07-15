@@ -6,6 +6,7 @@ import pytest
 from connectors.base import RepairDraft
 
 from harness.approvals import ApprovalAlreadyConfirmed, ApprovalInvalid, ApprovalService
+from harness.store import InMemoryCaseStore
 
 
 class Clock:
@@ -175,3 +176,24 @@ def test_clock_near_datetime_max_normalizes_expiry_overflow(now,ttl):
         propose(ApprovalService(clock=lambda:now),ttl=ttl)
     assert error.value.code in {"invalid_clock","invalid_ttl"}
     assert error.value.__cause__ is None
+
+def test_persisted_approval_can_be_loaded_and_asserted_by_new_service():
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); secret=b"s"*32
+    first=ApprovalService(store=store,secret=secret); p=first.propose(case_id=case.case_id,case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    c=first.confirm(p,approver_id="a")
+    second=ApprovalService(store=store,secret=secret); loaded=second.load_confirmation(case_id=case.case_id,confirmation_id=c.confirmation_id,tenant_id="t")
+    second.assert_valid(loaded,case_id=case.case_id,case_version=0,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
+
+def test_secret_must_be_exact_bytes_and_long_enough():
+    class BytesSubclass(bytes): pass
+    for secret in (b"short",BytesSubclass(b"x"*32)):
+        with pytest.raises(ValueError): ApprovalService(secret=secret)
+
+def test_two_persistent_services_have_one_confirmation_winner():
+    store=InMemoryCaseStore(); case=store.create_case(tenant_id="t",customer_ref="c"); secret=b"z"*32
+    first=ApprovalService(store=store,secret=secret); second=ApprovalService(store=store,secret=secret)
+    p=first.propose(case_id=case.case_id,case_version=0,tool_name="write",tool_version="1.0.0",arguments={})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures=[pool.submit(service.confirm,p,approver_id="a") for service in (first,second)]
+    assert sum(f.exception() is None for f in futures)==1
+    assert sum(isinstance(f.exception(),ApprovalAlreadyConfirmed) for f in futures)==1

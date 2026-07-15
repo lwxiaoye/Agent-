@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 from dataclasses import dataclass
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from threading import Lock, RLock
 from typing import Any, Mapping
@@ -15,8 +17,8 @@ from harness.approvals import ApprovalConfirmation, ApprovalInvalid, ApprovalPro
 from harness.context import strict_json_snapshot
 from harness.decision_gateway import AcceptedDecision
 from harness.envelopes import DecisionEnvelope, DecisionKind
-from harness.state_machine import CaseState
-from harness.store import CaseStore, IdempotencyConflict, freeze_json_object, thaw_json
+from harness.state_machine import CaseState, CaseStateMachine
+from harness.store import CaseStore, IdempotencyConflict, RecordConflict, VersionConflict, freeze_json_object, thaw_json
 from harness.verifier import ResultVerifier, VerificationFailed
 from tools.contracts import RiskLevel
 from tools.registry import ToolRegistry
@@ -64,15 +66,37 @@ class ExecutionOutcome:
 
 
 _KEY_LOCKS_GUARD=RLock()
-_KEY_LOCKS: dict[str,Lock]={}
+@dataclass
+class _LockEntry:
+    lock: Lock
+    refs: int = 0
+
+_KEY_LOCKS: dict[str,_LockEntry]={}
 
 
 class ToolExecutor:
-    def __init__(self, *, registry: ToolRegistry, store: CaseStore, approval_service: ApprovalService, connector: Any | None = None, verifier: ResultVerifier | None = None):
+    def __init__(self, *, registry: ToolRegistry, store: CaseStore, approval_service: ApprovalService, connector: Any | None = None, verifier: ResultVerifier | None = None,
+                 clock: Any | None = None, pending_lease: timedelta = timedelta(minutes=2)):
         self.registry=registry; self.store=store; self.approval_service=approval_service; self.connector=connector; self.verifier=verifier or ResultVerifier()
+        self._clock=clock or (lambda:datetime.now(timezone.utc))
+        if type(pending_lease) is not timedelta or pending_lease <= timedelta(0): raise ValueError("invalid pending lease")
+        self._pending_lease=pending_lease
 
-    def _lock(self,key: str) -> Lock:
-        with _KEY_LOCKS_GUARD: return _KEY_LOCKS.setdefault(key,Lock())
+    @property
+    def active_lock_count(self) -> int:
+        with _KEY_LOCKS_GUARD: return len(_KEY_LOCKS)
+
+    @contextmanager
+    def _locked(self,key: str):
+        with _KEY_LOCKS_GUARD:
+            entry=_KEY_LOCKS.setdefault(key,_LockEntry(Lock())); entry.refs += 1
+        entry.lock.acquire()
+        try: yield
+        finally:
+            entry.lock.release()
+            with _KEY_LOCKS_GUARD:
+                entry.refs -= 1
+                if entry.refs == 0 and _KEY_LOCKS.get(key) is entry: del _KEY_LOCKS[key]
 
     def execute(self, accepted: AcceptedDecision, *, identity: ExecutionIdentity, approval: ApprovalConfirmation | None = None) -> ExecutionOutcome:
         identity=self._validated_identity(identity)
@@ -100,7 +124,7 @@ class ToolExecutor:
         else:
             if approval is not None: raise ExecutionRejected("unexpected_approval")
             key=hashlib.sha256((identity.case_id+tool.name+repr(arguments)).encode()).hexdigest()
-        with self._lock(key):
+        with self._locked(key):
             approved_draft=approval.proposal.approved_draft if approval is not None else None
             return self._execute_locked(tool,arguments,identity,key,approved_draft)
 
@@ -118,6 +142,18 @@ class ToolExecutor:
                     or not hmac.compare_digest(case.tenant_id,identity.tenant_id)
                     or not hmac.compare_digest(case.customer_ref,identity.customer_ref)
                     or case.version != identity.case_version): raise TypeError
+            derived=case.state
+            if type(derived) is not CaseState: raise TypeError
+            machine=CaseStateMachine()
+            for event in self.store.list_events(identity.case_id,tenant_id=identity.tenant_id):
+                if event.event_type != "case_state_changed": continue
+                payload=thaw_json(event.payload)
+                if type(payload) is not dict or set(payload) != {"from_state","to_state"}: raise TypeError
+                if type(payload["from_state"]) is not str or type(payload["to_state"]) is not str: raise TypeError
+                source=CaseState(payload["from_state"]); target=CaseState(payload["to_state"])
+                if source is not derived: raise TypeError
+                derived=machine.transition(derived,target)
+            if identity.state is not derived: raise TypeError
             return identity
         except Exception: raise ExecutionRejected("invalid_identity") from None
 
@@ -125,12 +161,13 @@ class ToolExecutor:
         try:
             for old in self.store.list_tool_runs(identity.case_id,tenant_id=identity.tenant_id):
                 if old.idempotency_key == key:
-                    return self._replay(old,key)
+                    if old.status == "pending": return self._reconcile_pending(old,tool,identity,key,approved_draft)
+                    return self._replay(old,key,tool_name=tool.name,tool_version=tool.version)
             run=self.store.create_tool_run(identity.case_id,expected_version=identity.case_version,tool_name=tool.name,arguments=arguments,idempotency_key=key,tenant_id=identity.tenant_id)
         except IdempotencyConflict:
             try:
                 winner=next(item for item in self.store.list_tool_runs(identity.case_id,tenant_id=identity.tenant_id) if item.idempotency_key == key)
-                return self._replay(winner,key)
+                return self._replay(winner,key,tool_name=tool.name,tool_version=tool.version)
             except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="execution_in_progress",idempotency_key=key)
         except Exception:
             return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="ledger_unavailable",idempotency_key=key)
@@ -147,14 +184,30 @@ class ToolExecutor:
                 provisional=self.verifier.verify_repair_ticket(connector=self.connector,scope=scope,approved_draft=approved_draft,provisional_ticket=provisional).ticket
             result=self._safe_result(provisional)
             outcome=ExecutionOutcome(ExecutionStatus.SUCCEEDED,result,idempotency_key=key)
-            self.store.update_tool_run(identity.case_id,run.tool_run_id,expected_version=identity.case_version,status="succeeded",result=self._outcome_payload(outcome,tool.name),tenant_id=identity.tenant_id)
-            return outcome
+            return self._terminalize(run,identity,key,"succeeded",outcome,tool)
         except VerificationFailed as exc:
-            return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,exc.code)
+            return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,exc.code,tool)
         except (ConnectorTimeout, InvalidConnectorResponse, NotFound, PermissionDenied, ValueError, TypeError):
-            return self._fail(run,identity,key,ExecutionStatus.FAILED,"domain_failure")
+            return self._fail(run,identity,key,ExecutionStatus.FAILED,"domain_failure",tool)
         except Exception:
-            return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,"execution_uncertain")
+            return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,"execution_uncertain",tool)
+
+    def _reconcile_pending(self, run: Any, tool: Any, identity: ExecutionIdentity, key: str, approved_draft: Any) -> ExecutionOutcome:
+        try:
+            now=self._clock()
+            if type(now) is not datetime or now.tzinfo is not timezone.utc or type(run.updated_at) is not datetime or run.updated_at.tzinfo is not timezone.utc: raise ValueError
+            if now-run.updated_at <= self._pending_lease: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="execution_in_progress",idempotency_key=key)
+            if tool.name != "create_repair_ticket" or self.connector is None:
+                return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,"orphaned_no_remote_result",tool)
+            scope=SupportScope(tenant_id=identity.tenant_id,customer_ref=identity.customer_ref)
+            try: found=self.connector.get_repair_ticket_by_idempotency_key(scope=scope,idempotency_key=key)
+            except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="lookup_uncertain",idempotency_key=key)
+            if found is None: return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,"orphaned_no_remote_result",tool)
+            ticket=self.verifier.verify_repair_ticket(connector=self.connector,scope=scope,approved_draft=approved_draft,provisional_ticket=found).ticket
+            outcome=ExecutionOutcome(ExecutionStatus.SUCCEEDED,self._safe_result(ticket),idempotency_key=key)
+            return self._terminalize(run,identity,key,"succeeded",outcome,tool)
+        except VerificationFailed as exc: return self._fail(run,identity,key,ExecutionStatus.FAILED_SAFE,exc.code,tool)
+        except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="ledger_corrupt",idempotency_key=key)
 
     def _invoke(self, tool: Any, request: Any, context: SupportExecutionContext) -> Any:
         attempts=0
@@ -177,27 +230,45 @@ class ToolExecutor:
         if isinstance(value,Mapping): return strict_json_snapshot(value)
         return {"value":strict_json_snapshot(value)}
 
-    def _fail(self, run: Any, identity: ExecutionIdentity, key: str, status: ExecutionStatus, code: str) -> ExecutionOutcome:
+    def _fail(self, run: Any, identity: ExecutionIdentity, key: str, status: ExecutionStatus, code: str, tool: Any) -> ExecutionOutcome:
         outcome=ExecutionOutcome(status,code=code,idempotency_key=key)
-        try: self.store.update_tool_run(identity.case_id,run.tool_run_id,expected_version=identity.case_version,status="failed",result=self._outcome_payload(outcome,run.tool_name),tenant_id=identity.tenant_id)
-        except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="ledger_terminal_failed",idempotency_key=key)
-        return outcome
+        return self._terminalize(run,identity,key,"failed",outcome,tool)
+
+    def _terminalize(self, run: Any, identity: ExecutionIdentity, key: str, record_status: str,
+                     outcome: ExecutionOutcome, tool: Any) -> ExecutionOutcome:
+        for _ in range(3):
+            try:
+                version=self.store.get_case(identity.case_id,tenant_id=identity.tenant_id).version
+                self.store.update_tool_run(identity.case_id,run.tool_run_id,expected_version=version,status=record_status,
+                    result=self._outcome_payload(outcome,tool),tenant_id=identity.tenant_id)
+                return outcome
+            except VersionConflict: continue
+            except RecordConflict:
+                try: return self._replay(self.store.get_tool_run(identity.case_id,run.tool_run_id,tenant_id=identity.tenant_id),key,tool_name=tool.name,tool_version=tool.version)
+                except Exception: break
+            except Exception: break
+        return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="ledger_terminal_failed",idempotency_key=key)
 
     @staticmethod
-    def _outcome_payload(outcome: ExecutionOutcome, tool_name: str) -> dict[str,Any]:
+    def _outcome_payload(outcome: ExecutionOutcome, tool: Any) -> dict[str,Any]:
         return {"outcome_status":outcome.status.value,"error_code":outcome.code,"result":outcome.result,
-                "tool_name":tool_name,"idempotency_key":outcome.idempotency_key}
+                "tool_name":tool.name,"tool_version":tool.version,"idempotency_key":outcome.idempotency_key}
 
     @staticmethod
-    def _replay(record: Any, key: str) -> ExecutionOutcome:
+    def _replay(record: Any, key: str, *, tool_name: str, tool_version: str) -> ExecutionOutcome:
         if record.status == "pending": return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="execution_in_progress",idempotency_key=key)
         try:
             payload=thaw_json(record.result)
-            if (type(payload) is not dict or payload.get("idempotency_key") != key
-                    or payload.get("tool_name") != record.tool_name): raise ValueError
+            if (type(payload) is not dict or set(payload) != {"outcome_status","error_code","result","tool_name","tool_version","idempotency_key"}
+                    or payload.get("idempotency_key") != key or payload.get("tool_name") != record.tool_name
+                    or payload.get("tool_name") != tool_name or payload.get("tool_version") != tool_version): raise ValueError
             status=ExecutionStatus(payload["outcome_status"])
             code=payload.get("error_code"); result=payload.get("result")
-            if code is not None and type(code) is not str: raise ValueError
+            if record.status == "succeeded":
+                if status is not ExecutionStatus.SUCCEEDED or code is not None or type(result) is not dict: raise ValueError
+            elif record.status == "failed":
+                if status not in {ExecutionStatus.FAILED,ExecutionStatus.FAILED_SAFE} or type(code) is not str or result is not None: raise ValueError
+            else: raise ValueError
             return ExecutionOutcome(status,result,code,key)
         except Exception: return ExecutionOutcome(ExecutionStatus.FAILED_SAFE,code="ledger_corrupt",idempotency_key=key)
 
