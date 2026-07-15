@@ -530,6 +530,65 @@ def test_vendor_create_and_lookup_same_key_are_serialized():
     assert len(session.calls) == 4
 
 
+def _vendor_with_two_trusted_drafts(extra_responses):
+    now = "2026-01-01T00:00:00Z"
+    responses = [
+        FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}),
+        FakeResponse({"draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "summary": "one", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+        FakeResponse({"draft_ref": "D-2", "device_ref": "d", "issue_code": "SCREEN_DAMAGE", "summary": "two", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
+    ]
+    session = FakeSession(responses + list(extra_responses))
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test",
+        token="secret", session=session,
+    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    first = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="NO_CHARGE")
+    second = connector.draft_repair_ticket(scope=SCOPE_1, device_ref="d", issue_code="SCREEN_DAMAGE")
+    return connector, first, second, session
+
+
+def test_vendor_lookup_first_matching_draft_binds_and_returns_cache_without_post():
+    lookup = FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")
+    connector, first, _, session = _vendor_with_two_trusted_drafts([lookup])
+    recovered = connector.get_repair_ticket_by_idempotency_key(scope=SCOPE_1, idempotency_key="key")
+    calls = len(session.calls)
+    assert connector.create_repair_ticket(scope=SCOPE_1, draft_ref=first.draft_ref, idempotency_key="key") == recovered
+    assert len(session.calls) == calls
+
+
+def test_vendor_lookup_first_mismatched_draft_conflicts_without_post():
+    lookup = FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")
+    connector, _, second, session = _vendor_with_two_trusted_drafts([lookup])
+    connector.get_repair_ticket_by_idempotency_key(scope=SCOPE_1, idempotency_key="key")
+    calls = len(session.calls)
+    with pytest.raises(IdempotencyConflict):
+        connector.create_repair_ticket(scope=SCOPE_1, draft_ref=second.draft_ref, idempotency_key="key")
+    assert len(session.calls) == calls
+
+
+def test_vendor_lookup_first_and_matching_create_are_serialized():
+    entered = Event()
+    release = Event()
+
+    class BlockingLookup(FakeResponse):
+        def iter_content(self, chunk_size):
+            entered.set()
+            release.wait(timeout=2)
+            yield from super().iter_content(chunk_size)
+
+    lookup = BlockingLookup({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")
+    connector, first, _, session = _vendor_with_two_trusted_drafts([lookup])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lookup_future = pool.submit(connector.get_repair_ticket_by_idempotency_key, scope=SCOPE_1, idempotency_key="key")
+        assert entered.wait(timeout=1)
+        create_future = pool.submit(connector.create_repair_ticket, scope=SCOPE_1, draft_ref=first.draft_ref, idempotency_key="key")
+        assert len(session.calls) == 4
+        release.set()
+        assert lookup_future.result(timeout=2) == create_future.result(timeout=2)
+    assert len(session.calls) == 4
+
+
 def test_vendor_uncertain_create_requires_lookup_before_resend():
     invalid = FakeResponse({}, raw_content=b"not-json", url="https://support.vendor.test/v1/repair-tickets")
     lookup = FakeResponse({"found": True, "ticket": {"ticket_id": "R-1", "draft_ref": "D-1", "device_ref": "d", "issue_code": "NO_CHARGE", "status": "created", "created_at": "2026-01-01T00:00:00Z"}}, url="https://support.vendor.test/v1/repair-tickets/idempotency-lookup")

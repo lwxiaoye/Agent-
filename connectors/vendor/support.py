@@ -472,10 +472,25 @@ class VendorSupportConnector:
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         state = self._write_state(scoped_key)
         with state.lock:
+            if state.status == "succeeded" and state.ticket is not None:
+                if state.digest is None or state.draft is None:
+                    if (
+                        state.ticket.draft_ref != draft.draft_ref
+                        or state.ticket.device_ref != draft.device_ref
+                        or state.ticket.issue_code != draft.issue_code
+                    ):
+                        raise IdempotencyConflict(
+                            "idempotency key payload conflict"
+                        ) from None
+                    state.digest = digest
+                    state.draft = draft
+                elif state.digest != digest:
+                    raise IdempotencyConflict(
+                        "idempotency key payload conflict"
+                    ) from None
+                return state.ticket.model_copy(deep=True)
             if state.digest is not None and state.digest != digest:
                 raise IdempotencyConflict("idempotency key payload conflict") from None
-            if state.status == "succeeded" and state.ticket is not None:
-                return state.ticket.model_copy(deep=True)
             if state.status in {"inflight", "uncertain"}:
                 raise UncertainWrite("write outcome is uncertain; lookup required") from None
             state.digest = digest
