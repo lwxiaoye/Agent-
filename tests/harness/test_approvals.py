@@ -165,3 +165,13 @@ def test_maximum_ttl_is_accepted_but_expiry_boundary_is_not():
     clock.now=p.expires_at
     with pytest.raises(ApprovalInvalid) as error: s.assert_valid(c,case_id="c",case_version=1,tool_name="write",tool_version="1.0.0",arguments={},approved_draft=None,approver_id="a")
     assert error.value.code == "expired"
+
+@pytest.mark.parametrize("now,ttl",[
+    (datetime.max.replace(tzinfo=timezone.utc),timedelta(microseconds=1)),
+    (datetime.max.replace(tzinfo=timezone.utc)-timedelta(seconds=1),timedelta(seconds=2)),
+])
+def test_clock_near_datetime_max_normalizes_expiry_overflow(now,ttl):
+    with pytest.raises(ApprovalInvalid) as error:
+        propose(ApprovalService(clock=lambda:now),ttl=ttl)
+    assert error.value.code in {"invalid_clock","invalid_ttl"}
+    assert error.value.__cause__ is None

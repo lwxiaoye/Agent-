@@ -137,7 +137,9 @@ class ApprovalService:
         case_id = _required_text(case_id); tool_name = _required_text(tool_name); tool_version=_required_text(tool_version)
         case_version=_version(case_version)
         if type(ttl) is not timedelta or not timedelta(0) < ttl <= MAX_APPROVAL_TTL: raise ApprovalInvalid("invalid_ttl")
-        now = _utc(self._clock()); expires = now + ttl
+        now = _utc(self._clock())
+        try: expires = now + ttl
+        except OverflowError: raise ApprovalInvalid("invalid_clock") from None
         frozen, argument_digest = _arguments(arguments)
         draft,draft_digest=_draft(approved_draft)
         if tool_name == "create_repair_ticket":
