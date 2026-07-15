@@ -84,6 +84,36 @@ def _validate_json_shape(value: Any) -> None:
             stack.extend((item, depth + 1) for item in current)
 
 
+def _validate_transport_input(value: Any) -> None:
+    """Reject values that cannot be safely encoded before requests sees them."""
+
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeError:
+                raise InvalidConnectorResponse("invalid connector input") from None
+        elif type(current) in (int, float) or current is None:
+            if isinstance(current, float) and not math.isfinite(current):
+                raise InvalidConnectorResponse("invalid connector input") from None
+        elif isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+        else:
+            raise InvalidConnectorResponse("invalid connector input") from None
+
+
+def _require_text_inputs(*values: Any) -> None:
+    if any(type(value) is not str or not value for value in values):
+        raise InvalidConnectorResponse("invalid connector input") from None
+    for value in values:
+        _validate_transport_input(value)
+
+
 class VendorSupportConnector:
     _PATHS = {
         "validate_device": "/v1/devices/validate",
@@ -138,12 +168,21 @@ class VendorSupportConnector:
             raise ValueError("invalid vendor base URL")
         if not isinstance(token, str) or not token or any(c in token for c in "\r\n"):
             raise ValueError("invalid vendor credential")
+        try:
+            token.encode("utf-8", errors="strict")
+        except UnicodeError:
+            raise ValueError("invalid vendor credential") from None
+        valid_timeout_values = all(
+            type(value) in (int, float)
+            and math.isfinite(value)
+            and value > 0
+            for value in (connect_timeout, read_timeout)
+        )
         if (
             not isinstance(max_response_bytes, int)
             or isinstance(max_response_bytes, bool)
             or max_response_bytes <= 0
-            or connect_timeout <= 0
-            or read_timeout <= 0
+            or not valid_timeout_values
         ):
             raise ValueError("invalid vendor transport limits")
         self._base_url = f"https://{allowed_host}" + (
@@ -198,7 +237,7 @@ class VendorSupportConnector:
     def _expected_url(method: str, url: str, params: dict[str, Any] | None) -> str:
         try:
             return requests.Request(method=method, url=url, params=params).prepare().url
-        except requests.RequestException:
+        except Exception:
             raise InvalidConnectorResponse("vendor request URL invalid") from None
 
     def _request(
@@ -212,6 +251,9 @@ class VendorSupportConnector:
         idempotency_key: str | None = None,
         write: bool = False,
     ) -> Any:
+        _validate_transport_input(params)
+        _validate_transport_input(payload)
+        _validate_transport_input(idempotency_key)
         scope_key = self._scope_key(scope)
         headers = {
             "Accept": "application/json",
@@ -315,6 +357,7 @@ class VendorSupportConnector:
             ) from None
 
     def validate_device(self, *, scope: SupportScope, serial_number: str) -> DeviceSnapshot:
+        _require_text_inputs(serial_number)
         device = self._model(
             DeviceSnapshot,
             self._request(
@@ -332,6 +375,7 @@ class VendorSupportConnector:
         return device
 
     def get_warranty_status(self, *, scope: SupportScope, device_ref: str) -> WarrantySnapshot:
+        _require_text_inputs(device_ref)
         with self._lock:
             self._assert_owner(self._device_owners, device_ref, scope)
         result = self._model(
@@ -345,6 +389,7 @@ class VendorSupportConnector:
         return result
 
     def draft_repair_ticket(self, *, scope: SupportScope, device_ref: str, issue_code: str) -> RepairDraft:
+        _require_text_inputs(device_ref, issue_code)
         with self._lock:
             self._assert_owner(self._device_owners, device_ref, scope)
         result = self._model(
@@ -358,6 +403,9 @@ class VendorSupportConnector:
         return result
 
     def create_repair_ticket(self, *, scope: SupportScope, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
+        if not isinstance(draft, RepairDraft):
+            raise InvalidConnectorResponse("invalid connector input") from None
+        _require_text_inputs(idempotency_key)
         with self._lock:
             self._assert_owner(self._device_owners, draft.device_ref, scope)
         result = self._model(
@@ -376,6 +424,7 @@ class VendorSupportConnector:
         return result
 
     def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
+        _require_text_inputs(ticket_id)
         with self._lock:
             self._assert_owner(self._ticket_owners, ticket_id, scope)
         result = self._model(
@@ -389,12 +438,16 @@ class VendorSupportConnector:
         return result
 
     def search_knowledge(self, *, scope: SupportScope, query: str, limit: int = 5) -> tuple[KnowledgeHit, ...]:
+        _require_text_inputs(query)
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise InvalidConnectorResponse("invalid connector input") from None
         payload = self._request("GET", "search_knowledge", scope=scope, params={"query": query, "limit": limit})
         if not isinstance(payload, list):
             raise InvalidConnectorResponse("vendor response failed schema validation") from None
         return tuple(self._model(KnowledgeHit, item) for item in payload)
 
     def request_human_handoff(self, *, scope: SupportScope, reason_code: str, summary: str) -> HandoffReceipt:
+        _require_text_inputs(reason_code, summary)
         return self._model(
             HandoffReceipt,
             self._request("POST", "request_human_handoff", scope=scope, payload={"reason_code": reason_code, "summary": summary}),

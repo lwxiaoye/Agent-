@@ -519,3 +519,87 @@ def test_vendor_sanitizes_json_and_schema_exception_chains():
         rendered = "".join(traceback.format_exception(captured.value))
         assert marker not in rendered
         assert "TOKEN-MARKER" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("operation", "kwargs"),
+    [
+        ("search_knowledge", {"query": "PRIVATE-QUERY-\ud800", "limit": 2}),
+        ("get_repair_ticket", {"ticket_id": "PRIVATE-TICKET-\ud800"}),
+    ],
+)
+def test_vendor_rejects_invalid_unicode_inputs_without_traceback_leak(
+    operation, kwargs
+):
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="TOKEN-MARKER",
+        session=FakeSession([]),
+    )
+    with pytest.raises(InvalidConnectorResponse, match="input") as captured:
+        getattr(connector, operation)(scope=SCOPE_1, **kwargs)
+    assert captured.value.__cause__ is None
+    rendered = "".join(traceback.format_exception(captured.value))
+    assert "PRIVATE-" not in rendered
+    assert "TOKEN-MARKER" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("operation", "kwargs"),
+    [
+        ("search_knowledge", {"query": ["PRIVATE-QUERY"], "limit": 2}),
+        ("get_repair_ticket", {"ticket_id": ["PRIVATE-TICKET"]}),
+    ],
+)
+def test_vendor_rejects_invalid_input_types_as_sanitized_domain_errors(
+    operation, kwargs
+):
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession([]),
+    )
+    with pytest.raises(InvalidConnectorResponse, match="input") as captured:
+        getattr(connector, operation)(scope=SCOPE_1, **kwargs)
+    assert captured.value.__cause__ is None
+
+
+@pytest.mark.parametrize("field", ["connect_timeout", "read_timeout"])
+@pytest.mark.parametrize(
+    "value",
+    [True, False, "1", None, float("nan"), float("inf"), float("-inf"), 0, -1],
+)
+def test_vendor_rejects_invalid_timeout_types_and_values(field, value):
+    with pytest.raises(ValueError, match="transport limits"):
+        VendorSupportConnector(
+            base_url="https://support.vendor.test",
+            allowed_host="support.vendor.test",
+            token="secret",
+            session=FakeSession([]),
+            **{field: value},
+        )
+
+
+@pytest.mark.parametrize(
+    ("connect_timeout", "read_timeout", "expected"),
+    [(1, 2.5, (1.0, 2.5)), (0.25, 3, (0.25, 3.0))],
+)
+def test_vendor_normalizes_valid_numeric_timeouts(
+    connect_timeout, read_timeout, expected
+):
+    response = FakeResponse(
+        {"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}
+    )
+    session = FakeSession([response])
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=session,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+    )
+    connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert session.calls[0]["timeout"] == expected
