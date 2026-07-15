@@ -3,11 +3,12 @@ import inspect
 import pytest
 from pydantic import BaseModel
 
-from connectors.base import RepairDraft
+from connectors.base import RepairDraft, SupportScope
 from connectors.mock.support import MockSupportConnector
+from harness.envelopes import PROTECTED_ARGUMENTS
 from harness.state_machine import CaseState
 from tools.contracts import RiskLevel, ToolDefinition
-from tools.support_tools import build_support_tool_registry
+from tools.support_tools import SupportExecutionContext, build_support_tool_registry
 
 
 EXPECTED_NAMES = {
@@ -19,6 +20,27 @@ EXPECTED_NAMES = {
     "get_repair_ticket",
     "request_human_handoff",
 }
+SCOPE = SupportScope(tenant_id="tenant-1", customer_ref="customer-1")
+CONTEXT = SupportExecutionContext(scope=SCOPE)
+WRITE_CONTEXT = SupportExecutionContext(
+    scope=SCOPE, idempotency_key="case-1:create:v1"
+)
+
+
+def test_all_model_visible_inputs_exclude_protected_and_secret_fields():
+    registry = build_support_tool_registry(MockSupportConnector())
+    forbidden = PROTECTED_ARGUMENTS | {
+        "customer_ref",
+        "secret",
+        "token",
+        "authorization",
+    }
+    for name in EXPECTED_NAMES:
+        fields = set(registry.get(name).input_model.model_fields)
+        assert fields.isdisjoint(forbidden), (name, fields & forbidden)
+    assert set(registry.get("validate_device").input_model.model_fields) == {
+        "serial_number"
+    }
 
 
 def test_registry_contains_exactly_seven_versioned_executable_tools():
@@ -32,6 +54,10 @@ def test_registry_contains_exactly_seven_versioned_executable_tools():
         assert type(tool) is ToolDefinition
         assert issubclass(tool.input_model, BaseModel)
         assert issubclass(tool.output_model, BaseModel)
+        assert set(inspect.signature(tool.handler).parameters) == {
+            "request",
+            "execution_context",
+        }
 
 
 def test_risk_retry_and_allowed_state_contracts():
@@ -60,15 +86,14 @@ def test_risk_retry_and_allowed_state_contracts():
 def test_handlers_validate_typed_inputs_and_outputs():
     registry = build_support_tool_registry(MockSupportConnector())
     validate = registry.get_executable("validate_device")
-    validated_input = validate.input_model(
-        serial_number="APL-0001", customer_ref="customer-1"
-    )
-    device = validate.handler(validated_input)
+    validated_input = validate.input_model(serial_number="APL-0001")
+    device = validate.handler(validated_input, execution_context=CONTEXT)
     assert isinstance(device, validate.output_model)
 
     warranty_tool = registry.get_executable("get_warranty_status")
     warranty = warranty_tool.handler(
-        warranty_tool.input_model(device_ref=device.device_ref)
+        warranty_tool.input_model(device_ref=device.device_ref),
+        execution_context=CONTEXT,
     )
     assert isinstance(warranty, warranty_tool.output_model)
 
@@ -81,17 +106,17 @@ def test_create_input_excludes_protected_runtime_arguments_and_handler_requires_
         tool.input_model.model_fields
     )
     params = inspect.signature(tool.handler).parameters
-    assert set(params) == {"request", "idempotency_key"}
+    assert set(params) == {"request", "execution_context"}
 
     connector = MockSupportConnector()
-    device = connector.validate_device(
-        serial_number="APL-0001", customer_ref="customer-1"
-    )
+    device = connector.validate_device(scope=SCOPE, serial_number="APL-0001")
     draft = connector.draft_repair_ticket(
-        device_ref=device.device_ref, issue_code="NO_CHARGE"
+        scope=SCOPE, device_ref=device.device_ref, issue_code="NO_CHARGE"
     )
     request = tool.input_model(draft=draft)
-    result = tool.handler(request, idempotency_key="case-1:create:v1")
+    with pytest.raises(ValueError, match="idempotency"):
+        tool.handler(request, execution_context=CONTEXT)
+    result = tool.handler(request, execution_context=WRITE_CONTEXT)
     assert isinstance(result, tool.output_model)
 
 
@@ -101,7 +126,8 @@ def test_handoff_input_is_minimal_and_does_not_request_identity_or_sensitive_dat
     assert set(tool.input_model.model_fields) == {"reason_code", "summary"}
     assert tool.risk is RiskLevel.PASSTHROUGH
     result = tool.handler(
-        tool.input_model(reason_code="CUSTOMER_REQUEST", summary="Please call me")
+        tool.input_model(reason_code="CUSTOMER_REQUEST", summary="Please call me"),
+        execution_context=CONTEXT,
     )
     assert isinstance(result, tool.output_model)
 

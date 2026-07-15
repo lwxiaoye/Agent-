@@ -1,9 +1,12 @@
-"""HTTPS-only vendor support adapter with a fixed outbound request surface."""
+"""HTTPS-only, origin-pinned vendor support adapter."""
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import re
+from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -11,6 +14,7 @@ import requests
 from pydantic import ValidationError
 
 from connectors.base import (
+    ConnectorError,
     ConnectorTimeout,
     DeviceSnapshot,
     HandoffReceipt,
@@ -21,29 +25,66 @@ from connectors.base import (
     PermissionDenied,
     RepairDraft,
     RepairTicket,
+    SupportScope,
     UncertainWrite,
     WarrantySnapshot,
 )
+
+
+_MAX_JSON_DEPTH = 20
+_MAX_JSON_NODES = 2_000
+_MAX_JSON_STRING = 10_000
+_MAX_JSON_INTEGER_DIGITS = 64
 
 
 def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("duplicate JSON object key")
+            raise ValueError("duplicate key")
         result[key] = value
     return result
 
 
 def _reject_json_constant(_: str) -> None:
-    raise ValueError("non-finite JSON number")
+    raise ValueError("non-finite number")
+
+
+def _bounded_json_int(value: str) -> int:
+    digits = value.lstrip("-")
+    if len(digits) > _MAX_JSON_INTEGER_DIGITS:
+        raise ValueError("integer too large")
+    return int(value)
+
+
+def _bounded_json_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("non-finite number")
+    return result
+
+
+def _validate_json_shape(value: Any) -> None:
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        nodes += 1
+        if nodes > _MAX_JSON_NODES or depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON shape limit exceeded")
+        if isinstance(current, str):
+            if len(current) > _MAX_JSON_STRING:
+                raise ValueError("JSON string too long")
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if len(key) > _MAX_JSON_STRING:
+                    raise ValueError("JSON key too long")
+                stack.append((item, depth + 1))
+        elif isinstance(current, list):
+            stack.extend((item, depth + 1) for item in current)
 
 
 class VendorSupportConnector:
-    _HOST_PATTERN = re.compile(
-        r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
-        r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
-    )
     _PATHS = {
         "validate_device": "/v1/devices/validate",
         "get_warranty_status": "/v1/warranties",
@@ -53,184 +94,308 @@ class VendorSupportConnector:
         "search_knowledge": "/v1/knowledge",
         "request_human_handoff": "/v1/handoffs",
     }
+    _HOST_PATTERN = re.compile(
+        r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+        r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    )
 
     def __init__(
         self,
         *,
         base_url: str,
         token: str,
-        session: requests.Session | None = None,
         allowed_host: str | None = None,
         allowed_port: int = 443,
+        session: requests.Session | None = None,
         connect_timeout: float = 2.0,
         read_timeout: float = 5.0,
         max_response_bytes: int = 1_000_000,
     ) -> None:
+        if allowed_host is None:
+            raise ValueError("an independent allowed host pin is required")
+        if not self._valid_pinned_host(allowed_host):
+            raise ValueError("invalid allowed host pin")
         try:
             parsed = urlsplit(base_url)
             hostname = parsed.hostname
             parsed_port = parsed.port
         except (TypeError, ValueError):
             raise ValueError("invalid vendor base URL") from None
-        expected_host = allowed_host or hostname
         valid = (
             parsed.scheme == "https"
-            and bool(hostname)
-            and hostname == expected_host
-            and hostname.isascii()
-            and bool(self._HOST_PATTERN.fullmatch(hostname))
-            and all(not label.startswith("xn--") for label in hostname.split("."))
+            and hostname == allowed_host
             and parsed.username is None
             and parsed.password is None
             and not parsed.query
             and not parsed.fragment
             and parsed.path in ("", "/")
-            and (parsed_port or 443) == allowed_port
             and isinstance(allowed_port, int)
+            and not isinstance(allowed_port, bool)
             and 1 <= allowed_port <= 65535
+            and (parsed_port or 443) == allowed_port
         )
         if not valid:
             raise ValueError("invalid vendor base URL")
         if not isinstance(token, str) or not token or any(c in token for c in "\r\n"):
             raise ValueError("invalid vendor credential")
-        if connect_timeout <= 0 or read_timeout <= 0 or max_response_bytes <= 0:
+        if (
+            not isinstance(max_response_bytes, int)
+            or isinstance(max_response_bytes, bool)
+            or max_response_bytes <= 0
+            or connect_timeout <= 0
+            or read_timeout <= 0
+        ):
             raise ValueError("invalid vendor transport limits")
-        self._base_url = f"https://{hostname}" + (f":{allowed_port}" if allowed_port != 443 else "")
-        self._origin = ("https", hostname, allowed_port)
+        self._base_url = f"https://{allowed_host}" + (
+            f":{allowed_port}" if allowed_port != 443 else ""
+        )
         self._token = token
         self._session = session if session is not None else requests.Session()
         self._timeout = (float(connect_timeout), float(read_timeout))
         self._max_response_bytes = max_response_bytes
+        self._lock = RLock()
+        self._device_owners: dict[str, tuple[str, str]] = {}
+        self._ticket_owners: dict[str, tuple[str, str]] = {}
+
+    @classmethod
+    def _valid_pinned_host(cls, host: str) -> bool:
+        if (
+            not isinstance(host, str)
+            or host != host.lower()
+            or not host.isascii()
+            or host.endswith(".")
+            or host == "localhost"
+            or host.endswith(".local")
+            or host.isdigit()
+            or all(
+                re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", label)
+                for label in host.split(".")
+            )
+            or not cls._HOST_PATTERN.fullmatch(host)
+            or any(label.startswith("xn--") for label in host.split("."))
+        ):
+            return False
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return True
+        return False
+
+    @staticmethod
+    def _scope_key(scope: SupportScope) -> tuple[str, str]:
+        if not isinstance(scope, SupportScope):
+            raise ValueError("invalid support scope")
+        return scope.tenant_id, scope.customer_ref
+
+    def _assert_owner(
+        self, owners: dict[str, tuple[str, str]], reference: str, scope: SupportScope
+    ) -> None:
+        owner = owners.get(reference)
+        if owner is not None and owner != self._scope_key(scope):
+            raise NotFound("resource not found")
+
+    @staticmethod
+    def _expected_url(method: str, url: str, params: dict[str, Any] | None) -> str:
+        try:
+            return requests.Request(method=method, url=url, params=params).prepare().url
+        except requests.RequestException:
+            raise InvalidConnectorResponse("vendor request URL invalid") from None
 
     def _request(
         self,
         method: str,
         operation: str,
         *,
+        scope: SupportScope,
         params: dict[str, Any] | None = None,
         payload: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
         write: bool = False,
     ) -> Any:
-        headers = {"Accept": "application/json", "Authorization": f"Bearer {self._token}"}
+        scope_key = self._scope_key(scope)
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._token}",
+            "X-Tenant-Id": scope_key[0],
+            "X-Customer-Ref": scope_key[1],
+        }
         if payload is not None:
             headers["Content-Type"] = "application/json"
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        url = self._base_url + self._PATHS[operation]
+        expected_url = self._expected_url(method, url, params)
         response = None
         try:
             response = self._session.request(
                 method=method,
-                url=self._base_url + self._PATHS[operation],
+                url=url,
                 params=params,
                 json=payload,
                 headers=headers,
                 timeout=self._timeout,
                 allow_redirects=False,
                 verify=True,
+                stream=True,
             )
-            try:
-                parsed_url = urlsplit(response.url)
-                response_origin = (
-                    parsed_url.scheme,
-                    parsed_url.hostname,
-                    parsed_url.port or 443,
-                )
-            except (TypeError, ValueError):
-                raise InvalidConnectorResponse("vendor response origin mismatch") from None
             if 300 <= response.status_code < 400:
-                raise InvalidConnectorResponse("vendor redirect rejected")
-            if response_origin != self._origin:
-                raise InvalidConnectorResponse("vendor response origin mismatch")
+                raise InvalidConnectorResponse("vendor redirect rejected") from None
+            if response.url != expected_url:
+                raise InvalidConnectorResponse("vendor response URL mismatch") from None
             if response.status_code in (401, 403):
-                raise PermissionDenied("connector permission denied")
+                raise PermissionDenied("connector permission denied") from None
             if response.status_code == 404:
-                raise NotFound("resource not found")
+                raise NotFound("resource not found") from None
             if response.status_code == 409 and write:
-                raise IdempotencyConflict("idempotency key payload conflict")
+                raise IdempotencyConflict("idempotency key payload conflict") from None
             if response.status_code >= 500:
                 if write:
-                    raise UncertainWrite("write outcome is uncertain")
-                raise InvalidConnectorResponse("vendor service error")
+                    raise UncertainWrite("write outcome is uncertain") from None
+                raise InvalidConnectorResponse("vendor service error") from None
             if response.status_code >= 400:
-                raise InvalidConnectorResponse("vendor request rejected")
+                raise InvalidConnectorResponse("vendor request rejected") from None
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
-                raise InvalidConnectorResponse("vendor response is not JSON")
-            content = response.content
-            if len(content) > self._max_response_bytes:
-                raise InvalidConnectorResponse("vendor response too large")
+                raise InvalidConnectorResponse("vendor response is not JSON") from None
+            declared = response.headers.get("Content-Length")
+            if declared is not None:
+                if not declared.isascii() or not declared.isdigit():
+                    raise InvalidConnectorResponse("invalid response length") from None
+                if int(declared) > self._max_response_bytes:
+                    raise InvalidConnectorResponse("vendor response too large") from None
+            chunks: list[bytes] = []
+            received = 0
+            for chunk in response.iter_content(chunk_size=min(65_536, self._max_response_bytes + 1)):
+                if not isinstance(chunk, bytes):
+                    raise InvalidConnectorResponse("invalid response chunk") from None
+                received += len(chunk)
+                if received > self._max_response_bytes:
+                    raise InvalidConnectorResponse("vendor response too large") from None
+                chunks.append(chunk)
             try:
-                return json.loads(
-                    content.decode("utf-8"),
+                value = json.loads(
+                    b"".join(chunks).decode("utf-8"),
                     object_pairs_hook=_strict_json_object,
                     parse_constant=_reject_json_constant,
+                    parse_int=_bounded_json_int,
+                    parse_float=_bounded_json_float,
                 )
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                raise InvalidConnectorResponse("vendor returned invalid JSON") from exc
-        except requests.Timeout as exc:
+                _validate_json_shape(value)
+                return value
+            except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+                raise InvalidConnectorResponse("vendor returned invalid JSON") from None
+        except requests.Timeout:
             if write:
-                raise UncertainWrite("write outcome is uncertain") from exc
-            raise ConnectorTimeout("connector timed out") from exc
-        except requests.RequestException as exc:
+                raise UncertainWrite("write outcome is uncertain") from None
+            raise ConnectorTimeout("connector timed out") from None
+        except requests.RequestException:
             if write:
-                raise UncertainWrite("write outcome is uncertain") from exc
-            raise InvalidConnectorResponse("vendor transport failure") from exc
+                raise UncertainWrite("write outcome is uncertain") from None
+            raise InvalidConnectorResponse("vendor transport failure") from None
+        except ConnectorError:
+            raise
+        except Exception:
+            raise InvalidConnectorResponse("vendor response processing failed") from None
         finally:
             if response is not None:
-                response.close()
+                try:
+                    response.close()
+                except Exception:
+                    raise InvalidConnectorResponse("vendor response close failed") from None
 
     @staticmethod
     def _model(model_type, payload):
         try:
-            # JSON mode permits RFC3339 timestamps while retaining strict scalar
-            # types, enum validation, frozen output, and extra-field rejection.
             return model_type.model_validate_json(
-                json.dumps(payload, separators=(",", ":"))
+                json.dumps(payload, separators=(",", ":"), allow_nan=False)
             )
-        except (ValidationError, TypeError, ValueError) as exc:
-            raise InvalidConnectorResponse("vendor response failed schema validation") from exc
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise InvalidConnectorResponse(
+                "vendor response failed schema validation"
+            ) from None
 
-    def validate_device(self, *, serial_number: str, customer_ref: str) -> DeviceSnapshot:
-        payload = self._request(
-            "POST",
-            "validate_device",
-            payload={"serial_number": serial_number, "customer_ref": customer_ref},
+    def validate_device(self, *, scope: SupportScope, serial_number: str) -> DeviceSnapshot:
+        device = self._model(
+            DeviceSnapshot,
+            self._request(
+                "POST",
+                "validate_device",
+                scope=scope,
+                payload={"serial_number": serial_number},
+            ),
         )
-        return self._model(DeviceSnapshot, payload)
+        with self._lock:
+            owner = self._device_owners.get(device.device_ref)
+            if owner is not None and owner != self._scope_key(scope):
+                raise NotFound("device not found") from None
+            self._device_owners[device.device_ref] = self._scope_key(scope)
+        return device
 
-    def get_warranty_status(self, *, device_ref: str) -> WarrantySnapshot:
-        payload = self._request("GET", "get_warranty_status", params={"device_ref": device_ref})
-        return self._model(WarrantySnapshot, payload)
-
-    def draft_repair_ticket(self, *, device_ref: str, issue_code: str) -> RepairDraft:
-        payload = self._request(
-            "POST", "draft_repair_ticket", payload={"device_ref": device_ref, "issue_code": issue_code}
+    def get_warranty_status(self, *, scope: SupportScope, device_ref: str) -> WarrantySnapshot:
+        with self._lock:
+            self._assert_owner(self._device_owners, device_ref, scope)
+        result = self._model(
+            WarrantySnapshot,
+            self._request("GET", "get_warranty_status", scope=scope, params={"device_ref": device_ref}),
         )
-        return self._model(RepairDraft, payload)
+        if result.device_ref != device_ref:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
+        with self._lock:
+            self._device_owners[device_ref] = self._scope_key(scope)
+        return result
 
-    def create_repair_ticket(self, *, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
-        payload = self._request(
-            "POST",
-            "create_repair_ticket",
-            payload={"draft": draft.model_dump(mode="json")},
-            idempotency_key=idempotency_key,
-            write=True,
+    def draft_repair_ticket(self, *, scope: SupportScope, device_ref: str, issue_code: str) -> RepairDraft:
+        with self._lock:
+            self._assert_owner(self._device_owners, device_ref, scope)
+        result = self._model(
+            RepairDraft,
+            self._request("POST", "draft_repair_ticket", scope=scope, payload={"device_ref": device_ref, "issue_code": issue_code}),
         )
-        return self._model(RepairTicket, payload)
+        if result.device_ref != device_ref:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
+        with self._lock:
+            self._device_owners[device_ref] = self._scope_key(scope)
+        return result
 
-    def get_repair_ticket(self, *, ticket_id: str) -> RepairTicket:
-        payload = self._request("GET", "get_repair_ticket", params={"ticket_id": ticket_id})
-        return self._model(RepairTicket, payload)
+    def create_repair_ticket(self, *, scope: SupportScope, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
+        with self._lock:
+            self._assert_owner(self._device_owners, draft.device_ref, scope)
+        result = self._model(
+            RepairTicket,
+            self._request(
+                "POST", "create_repair_ticket", scope=scope,
+                payload={"draft": draft.model_dump(mode="json")},
+                idempotency_key=idempotency_key, write=True,
+            ),
+        )
+        if result.device_ref != draft.device_ref or result.issue_code != draft.issue_code:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
+        with self._lock:
+            self._device_owners[draft.device_ref] = self._scope_key(scope)
+            self._ticket_owners[result.ticket_id] = self._scope_key(scope)
+        return result
 
-    def search_knowledge(self, *, query: str, limit: int = 5) -> tuple[KnowledgeHit, ...]:
-        payload = self._request("GET", "search_knowledge", params={"query": query, "limit": limit})
+    def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
+        with self._lock:
+            self._assert_owner(self._ticket_owners, ticket_id, scope)
+        result = self._model(
+            RepairTicket,
+            self._request("GET", "get_repair_ticket", scope=scope, params={"ticket_id": ticket_id}),
+        )
+        if result.ticket_id != ticket_id:
+            raise InvalidConnectorResponse("vendor response reference mismatch") from None
+        with self._lock:
+            self._ticket_owners[ticket_id] = self._scope_key(scope)
+        return result
+
+    def search_knowledge(self, *, scope: SupportScope, query: str, limit: int = 5) -> tuple[KnowledgeHit, ...]:
+        payload = self._request("GET", "search_knowledge", scope=scope, params={"query": query, "limit": limit})
         if not isinstance(payload, list):
-            raise InvalidConnectorResponse("vendor response failed schema validation")
+            raise InvalidConnectorResponse("vendor response failed schema validation") from None
         return tuple(self._model(KnowledgeHit, item) for item in payload)
 
-    def request_human_handoff(self, *, reason_code: str, summary: str) -> HandoffReceipt:
-        payload = self._request(
-            "POST", "request_human_handoff", payload={"reason_code": reason_code, "summary": summary}
+    def request_human_handoff(self, *, scope: SupportScope, reason_code: str, summary: str) -> HandoffReceipt:
+        return self._model(
+            HandoffReceipt,
+            self._request("POST", "request_human_handoff", scope=scope, payload={"reason_code": reason_code, "summary": summary}),
         )
-        return self._model(HandoffReceipt, payload)

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 import pytest
 from pydantic import ValidationError
+import traceback
 
 from connectors.base import (
     ConnectorTimeout,
@@ -12,30 +13,39 @@ from connectors.base import (
     NotFound,
     PermissionDenied,
     RepairDraft,
+    SupportScope,
     UncertainWrite,
 )
 from connectors.mock.support import MockSupportConnector
 from connectors.vendor.support import VendorSupportConnector
 
+SCOPE_1 = SupportScope(tenant_id="tenant-1", customer_ref="customer-1")
+SCOPE_2 = SupportScope(tenant_id="tenant-1", customer_ref="customer-2")
+OTHER_TENANT = SupportScope(tenant_id="tenant-2", customer_ref="customer-1")
+
 
 def assert_support_connector_contract(connector):
     device = connector.validate_device(
-        serial_number="APL-0001", customer_ref="customer-1"
+        scope=SCOPE_1, serial_number="APL-0001"
     )
     assert device.serial_number == "APL-0001"
-    warranty = connector.get_warranty_status(device_ref=device.device_ref)
+    warranty = connector.get_warranty_status(scope=SCOPE_1, device_ref=device.device_ref)
     assert warranty.coverage in {"active", "expired", "unknown"}
     draft = connector.draft_repair_ticket(
-        device_ref=device.device_ref, issue_code="NO_CHARGE"
+        scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
     )
     created = connector.create_repair_ticket(
-        draft=draft, idempotency_key="case-1:create:v1"
+        scope=SCOPE_1, draft=draft, idempotency_key="case-1:create:v1"
     )
     repeated = connector.create_repair_ticket(
-        draft=draft, idempotency_key="case-1:create:v1"
+        scope=SCOPE_1, draft=draft, idempotency_key="case-1:create:v1"
     )
     assert repeated.ticket_id == created.ticket_id
-    assert connector.get_repair_ticket(ticket_id=created.ticket_id) == created
+    assert connector.get_repair_ticket(scope=SCOPE_1, ticket_id=created.ticket_id) == created
+    assert connector.search_knowledge(scope=SCOPE_1, query="battery", limit=2)
+    assert connector.request_human_handoff(
+        scope=SCOPE_1, reason_code="CUSTOMER_REQUEST", summary="Human please"
+    ).status == "requested"
 
 
 def test_mock_implements_shared_contract():
@@ -65,22 +75,18 @@ def test_snapshots_are_strict_frozen_and_require_aware_times():
 def test_mock_enforces_customer_scope_without_existence_leak():
     connector = MockSupportConnector()
     with pytest.raises(NotFound, match="device not found"):
-        connector.validate_device(
-            serial_number="APL-0001", customer_ref="customer-2"
-        )
+        connector.validate_device(scope=SCOPE_2, serial_number="APL-0001")
     with pytest.raises(NotFound, match="device not found"):
-        connector.validate_device(
-            serial_number="DOES-NOT-EXIST", customer_ref="customer-2"
-        )
+        connector.validate_device(scope=SCOPE_2, serial_number="DOES-NOT-EXIST")
+    with pytest.raises(NotFound, match="device not found"):
+        connector.validate_device(scope=OTHER_TENANT, serial_number="APL-0001")
 
 
 def test_mock_samples_and_knowledge_order_are_deterministic():
     connector = MockSupportConnector()
-    assert connector.validate_device(
-        serial_number="LEN-0001", customer_ref="customer-2"
-    ).manufacturer == "Lenovo"
-    first = connector.search_knowledge(query="battery charge", limit=5)
-    second = connector.search_knowledge(query="battery charge", limit=5)
+    assert connector.validate_device(scope=SCOPE_2, serial_number="LEN-0001").manufacturer == "Lenovo"
+    first = connector.search_knowledge(scope=SCOPE_1, query="battery charge", limit=5)
+    second = connector.search_knowledge(scope=SCOPE_1, query="battery charge", limit=5)
     assert first == second
     assert [hit.score for hit in first] == sorted(
         [hit.score for hit in first], reverse=True
@@ -89,17 +95,15 @@ def test_mock_samples_and_knowledge_order_are_deterministic():
 
 def test_mock_idempotency_conflict_and_concurrent_deduplication():
     connector = MockSupportConnector()
-    device = connector.validate_device(
-        serial_number="APL-0001", customer_ref="customer-1"
-    )
+    device = connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
     draft = connector.draft_repair_ticket(
-        device_ref=device.device_ref, issue_code="NO_CHARGE"
+        scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
     )
     with ThreadPoolExecutor(max_workers=8) as pool:
         tickets = list(
             pool.map(
                 lambda _: connector.create_repair_ticket(
-                    draft=draft, idempotency_key="case-concurrent:create:v1"
+                    scope=SCOPE_1, draft=draft, idempotency_key="case-concurrent:create:v1"
                 ),
                 range(24),
             )
@@ -109,26 +113,36 @@ def test_mock_idempotency_conflict_and_concurrent_deduplication():
     conflicting = draft.model_copy(update={"issue_code": "SCREEN_DAMAGE"})
     with pytest.raises(IdempotencyConflict):
         connector.create_repair_ticket(
-            draft=conflicting, idempotency_key="case-concurrent:create:v1"
+            scope=SCOPE_1, draft=conflicting, idempotency_key="case-concurrent:create:v1"
         )
+    with pytest.raises(NotFound):
+        connector.create_repair_ticket(
+            scope=SCOPE_2, draft=draft, idempotency_key="case-concurrent:create:v1"
+        )
+    with pytest.raises(NotFound):
+        connector.get_warranty_status(scope=SCOPE_2, device_ref=device.device_ref)
+    with pytest.raises(NotFound):
+        connector.draft_repair_ticket(
+            scope=SCOPE_2, device_ref=device.device_ref, issue_code="NO_CHARGE"
+        )
+    with pytest.raises(NotFound):
+        connector.get_repair_ticket(scope=SCOPE_2, ticket_id=tickets[0].ticket_id)
 
 
 def test_mock_uncertain_write_commits_once_and_retry_recovers():
     connector = MockSupportConnector(failure_modes={"create_repair_ticket": "uncertain-write"})
-    device = connector.validate_device(
-        serial_number="APL-0001", customer_ref="customer-1"
-    )
+    device = connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
     draft = connector.draft_repair_ticket(
-        device_ref=device.device_ref, issue_code="NO_CHARGE"
+        scope=SCOPE_1, device_ref=device.device_ref, issue_code="NO_CHARGE"
     )
     with pytest.raises(UncertainWrite):
         connector.create_repair_ticket(
-            draft=draft, idempotency_key="case-uncertain:create:v1"
+            scope=SCOPE_1, draft=draft, idempotency_key="case-uncertain:create:v1"
         )
     recovered = connector.create_repair_ticket(
-        draft=draft, idempotency_key="case-uncertain:create:v1"
+        scope=SCOPE_1, draft=draft, idempotency_key="case-uncertain:create:v1"
     )
-    assert connector.get_repair_ticket(ticket_id=recovered.ticket_id) == recovered
+    assert connector.get_repair_ticket(scope=SCOPE_1, ticket_id=recovered.ticket_id) == recovered
 
 
 @pytest.mark.parametrize(
@@ -138,7 +152,7 @@ def test_mock_uncertain_write_commits_once_and_retry_recovers():
 def test_mock_injectable_read_failures(mode, error):
     connector = MockSupportConnector(failure_modes={"search_knowledge": mode})
     with pytest.raises(error):
-        connector.search_knowledge(query="charge")
+        connector.search_knowledge(scope=SCOPE_1, query="charge")
 
 
 class FakeResponse:
@@ -150,18 +164,31 @@ class FakeResponse:
         url="https://support.vendor.test/v1/devices/validate",
         content_type="application/json",
         raw_content=None,
+        content_length=None,
+        chunks=None,
     ):
         import json
 
         self.status_code = status
         self.url = url
-        self.headers = {"Content-Type": content_type}
-        self.content = (
+        self._content = (
             raw_content
             if raw_content is not None
             else json.dumps(payload).encode("utf-8")
         )
+        self.headers = {"Content-Type": content_type}
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+        self._chunks = chunks
         self.closed = False
+
+    @property
+    def content(self):
+        raise AssertionError("bounded connector must not access response.content")
+
+    def iter_content(self, chunk_size):
+        del chunk_size
+        yield from (self._chunks if self._chunks is not None else [self._content])
 
     def close(self):
         self.closed = True
@@ -189,11 +216,13 @@ def vendor_contract_responses():
     now = "2026-01-01T00:00:00Z"
     return [
         FakeResponse({"device_ref": "dev-apl", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "iPhone 15"}),
-        FakeResponse({"device_ref": "dev-apl", "coverage": "active", "expires_at": "2027-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/warranties"),
+        FakeResponse({"device_ref": "dev-apl", "coverage": "active", "expires_at": "2027-01-01T00:00:00Z"}, url="https://support.vendor.test/v1/warranties?device_ref=dev-apl"),
         FakeResponse({"device_ref": "dev-apl", "issue_code": "NO_CHARGE", "summary": "No charge", "created_at": now}, url="https://support.vendor.test/v1/repair-drafts"),
         FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
         FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
-        FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets"),
+        FakeResponse({"ticket_id": "R-1", "device_ref": "dev-apl", "issue_code": "NO_CHARGE", "status": "created", "created_at": now}, url="https://support.vendor.test/v1/repair-tickets?ticket_id=R-1"),
+        FakeResponse([{"article_id": "kb-1", "title": "Battery", "snippet": "Charge it", "score": 0.9}], url="https://support.vendor.test/v1/knowledge?query=battery&limit=2"),
+        FakeResponse({"handoff_id": "H-1", "status": "requested", "reason_code": "CUSTOMER_REQUEST", "created_at": now}, url="https://support.vendor.test/v1/handoffs"),
     ]
 
 
@@ -201,11 +230,12 @@ def test_vendor_implements_shared_contract_with_scripted_session():
     responses = vendor_contract_responses()
     session = FakeSession(responses)
     connector = VendorSupportConnector(
-        base_url="https://support.vendor.test", token="secret", session=session
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test", token="secret", session=session
     )
     assert_support_connector_contract(connector)
     assert all(call["allow_redirects"] is False for call in session.calls)
     assert all(call["verify"] is True for call in session.calls)
+    assert all(call["stream"] is True for call in session.calls)
     assert all(call["timeout"] == (2.0, 5.0) for call in session.calls)
     assert all("secret" not in call["url"] for call in session.calls)
     assert all(response.closed for response in responses)
@@ -238,17 +268,53 @@ def test_vendor_rejects_unsafe_base_urls(url):
         )
 
 
+def test_vendor_requires_independent_origin_pin():
+    with pytest.raises(ValueError, match="allowed host"):
+        VendorSupportConnector(
+            base_url="https://support.vendor.test",
+            token="secret",
+            session=FakeSession([]),
+        )
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost",
+        "service.local",
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "2130706433",
+        "0177.0.0.1",
+        "0x7f.0.0.1",
+        "support.vendor.test.",
+        "xn--fsqu00a.test",
+    ],
+)
+def test_vendor_rejects_untrusted_or_ambiguous_pinned_hosts(host):
+    with pytest.raises(ValueError):
+        VendorSupportConnector(
+            base_url=f"https://{host}",
+            allowed_host=host,
+            token="secret",
+            session=FakeSession([]),
+        )
+
+
 def test_vendor_preserves_falsey_injected_session_and_parameterizes_values():
     response = FakeResponse({"device_ref": "d", "serial_number": "../APL-0001", "manufacturer": "Apple", "model": "X"})
     session = FalseySession([response])
     connector = VendorSupportConnector(
-        base_url="https://support.vendor.test", token="secret", session=session
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test", token="secret", session=session
     )
-    connector.validate_device(serial_number="../APL-0001", customer_ref="customer-1")
+    connector.validate_device(scope=SCOPE_1, serial_number="../APL-0001")
     call = session.calls[0]
     assert call["url"] == "https://support.vendor.test/v1/devices/validate"
     assert call["json"]["serial_number"] == "../APL-0001"
     assert call["headers"]["Authorization"] == "Bearer secret"
+    assert call["headers"]["X-Tenant-Id"] == SCOPE_1.tenant_id
+    assert call["headers"]["X-Customer-Ref"] == SCOPE_1.customer_ref
     assert response.closed
 
 
@@ -271,12 +337,13 @@ def test_vendor_preserves_falsey_injected_session_and_parameterizes_values():
 def test_vendor_maps_or_rejects_unsafe_responses(response, error):
     connector = VendorSupportConnector(
         base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
         token="do-not-leak",
         session=FakeSession([response]),
         max_response_bytes=1024,
     )
     with pytest.raises(error) as captured:
-        connector.validate_device(serial_number="APL-0001", customer_ref="customer-1")
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
     assert "do-not-leak" not in str(captured.value)
     assert response.closed
 
@@ -285,6 +352,7 @@ def test_vendor_maps_idempotency_conflict_without_exposing_body():
     response = FakeResponse({"error": "private customer data"}, status=409, url="https://support.vendor.test/v1/repair-tickets")
     connector = VendorSupportConnector(
         base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
         token="secret",
         session=FakeSession([response]),
     )
@@ -295,7 +363,7 @@ def test_vendor_maps_idempotency_conflict_without_exposing_body():
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
     with pytest.raises(IdempotencyConflict) as captured:
-        connector.create_repair_ticket(draft=draft, idempotency_key="case-1:create:v1")
+        connector.create_repair_ticket(scope=SCOPE_1, draft=draft, idempotency_key="case-1:create:v1")
     assert "private customer data" not in str(captured.value)
     assert response.closed
 
@@ -303,10 +371,116 @@ def test_vendor_maps_idempotency_conflict_without_exposing_body():
 def test_vendor_rejects_malformed_response_url_and_closes_response():
     response = FakeResponse({}, url="https://support.vendor.test:notaport/path")
     connector = VendorSupportConnector(
-        base_url="https://support.vendor.test", token="secret", session=FakeSession([response])
+        base_url="https://support.vendor.test", allowed_host="support.vendor.test", token="secret", session=FakeSession([response])
     )
-    with pytest.raises(InvalidConnectorResponse, match="origin"):
-        connector.validate_device(serial_number="APL-0001", customer_ref="customer-1")
+    with pytest.raises(InvalidConnectorResponse, match="URL"):
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert response.closed
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://support.vendor.test/v1/devices/other",
+        "https://support.vendor.test/v1/devices/validate?extra=1",
+        "https://support.vendor.test/v1/devices/validate#fragment",
+        "https://user@support.vendor.test/v1/devices/validate",
+    ],
+)
+def test_vendor_requires_exact_expected_response_url(url):
+    response = FakeResponse({}, url=url)
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession([response]),
+    )
+    with pytest.raises(InvalidConnectorResponse, match="URL"):
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert response.closed
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse({}, content_length=1025),
+        FakeResponse({}, chunks=[b"x" * 700, b"y" * 325]),
+    ],
+)
+def test_vendor_streaming_rejects_declared_and_chunked_oversize(response):
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession([response]),
+        max_response_bytes=1024,
+    )
+    with pytest.raises(InvalidConnectorResponse, match="large"):
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert response.closed
+
+
+def test_vendor_accepts_exact_streaming_boundary():
+    import json
+
+    body = json.dumps({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": "X"}).encode()
+    response = FakeResponse({}, raw_content=body, content_length=len(body), chunks=[body[:10], body[10:]])
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession([response]),
+        max_response_bytes=len(body),
+    )
+    assert connector.validate_device(scope=SCOPE_1, serial_number="APL-0001").device_ref == "d"
+    assert response.closed
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        (b'{"x":' * 25) + b"0" + (b"}" * 25),
+        (b'{"x":"' + (b"a" * 10_001) + b'"}'),
+        (b'{"x":' + (b"9" * 65) + b"}"),
+        (b"[" + b",".join([b"0"] * 2_001) + b"]"),
+    ],
+)
+def test_vendor_rejects_bounded_json_resource_exhaustion(raw_content):
+    response = FakeResponse({}, raw_content=raw_content)
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession([response]),
+        max_response_bytes=50_000,
+    )
+    with pytest.raises(InvalidConnectorResponse, match="JSON") as captured:
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert captured.value.__cause__ is None
+    assert response.closed
+
+
+def test_vendor_sanitizes_stream_and_close_failures():
+    class BrokenResponse(FakeResponse):
+        def iter_content(self, chunk_size):
+            del chunk_size
+            raise RuntimeError("PRIVATE-STREAM")
+            yield b""  # pragma: no cover
+
+        def close(self):
+            self.closed = True
+
+    response = BrokenResponse({})
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="secret",
+        session=FakeSession([response]),
+    )
+    with pytest.raises(InvalidConnectorResponse) as captured:
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert captured.value.__cause__ is None
+    assert "PRIVATE-STREAM" not in "".join(traceback.format_exception(captured.value))
     assert response.closed
 
 
@@ -315,8 +489,33 @@ def test_vendor_maps_requests_timeout_without_leaking_inputs():
 
     connector = VendorSupportConnector(
         base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
         token="secret",
         session=FakeSession([requests.Timeout("contains details")]),
     )
-    with pytest.raises(ConnectorTimeout, match="connector timed out"):
-        connector.validate_device(serial_number="APL-0001", customer_ref="customer-1")
+    with pytest.raises(ConnectorTimeout, match="connector timed out") as captured:
+        connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+    assert captured.value.__cause__ is None
+    rendered = "".join(traceback.format_exception(captured.value))
+    assert "contains details" not in rendered
+
+
+def test_vendor_sanitizes_json_and_schema_exception_chains():
+    marker = "PRIVATE-VENDOR-VALUE"
+    responses = [
+        FakeResponse({}, raw_content=("{not-json:" + marker).encode()),
+        FakeResponse({"device_ref": "d", "serial_number": "APL-0001", "manufacturer": "Apple", "model": marker, "unexpected": marker}),
+    ]
+    connector = VendorSupportConnector(
+        base_url="https://support.vendor.test",
+        allowed_host="support.vendor.test",
+        token="TOKEN-MARKER",
+        session=FakeSession(responses),
+    )
+    for _ in responses:
+        with pytest.raises(InvalidConnectorResponse) as captured:
+            connector.validate_device(scope=SCOPE_1, serial_number="APL-0001")
+        assert captured.value.__cause__ is None
+        rendered = "".join(traceback.format_exception(captured.value))
+        assert marker not in rendered
+        assert "TOKEN-MARKER" not in rendered

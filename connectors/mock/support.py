@@ -20,6 +20,7 @@ from connectors.base import (
     PermissionDenied,
     RepairDraft,
     RepairTicket,
+    SupportScope,
     UncertainWrite,
     WarrantySnapshot,
 )
@@ -39,13 +40,13 @@ class MockSupportConnector:
         self._failure_modes = dict(failure_modes or {})
         self._lock = RLock()
         self._devices = {
-            ("APL-0001", "customer-1"): DeviceSnapshot(
+            ("tenant-1", "customer-1", "APL-0001"): DeviceSnapshot(
                 device_ref="device-apl-0001",
                 serial_number="APL-0001",
                 manufacturer="Apple",
                 model="iPhone 15",
             ),
-            ("LEN-0001", "customer-2"): DeviceSnapshot(
+            ("tenant-1", "customer-2", "LEN-0001"): DeviceSnapshot(
                 device_ref="device-len-0001",
                 serial_number="LEN-0001",
                 manufacturer="Lenovo",
@@ -64,9 +65,24 @@ class MockSupportConnector:
                 expires_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
             ),
         }
-        self._tickets_by_key: dict[str, tuple[str, RepairTicket]] = {}
+        self._device_owners = {
+            device.device_ref: (tenant_id, customer_ref)
+            for (tenant_id, customer_ref, _), device in self._devices.items()
+        }
+        self._tickets_by_key: dict[tuple[str, str, str], tuple[str, RepairTicket]] = {}
         self._tickets_by_id: dict[str, RepairTicket] = {}
-        self._uncertain_reported: set[str] = set()
+        self._ticket_owners: dict[str, tuple[str, str]] = {}
+        self._uncertain_reported: set[tuple[str, str, str]] = set()
+
+    @staticmethod
+    def _scope_key(scope: SupportScope) -> tuple[str, str]:
+        if not isinstance(scope, SupportScope):
+            raise ValueError("invalid support scope")
+        return scope.tenant_id, scope.customer_ref
+
+    def _require_device(self, scope: SupportScope, device_ref: str) -> None:
+        if self._device_owners.get(device_ref) != self._scope_key(scope):
+            raise NotFound("device not found")
 
     def _fail_read(self, operation: str) -> None:
         mode = self._failure_modes.get(operation)
@@ -75,24 +91,25 @@ class MockSupportConnector:
         if mode == "permission":
             raise PermissionDenied("connector permission denied")
 
-    def validate_device(self, *, serial_number: str, customer_ref: str) -> DeviceSnapshot:
+    def validate_device(self, *, scope: SupportScope, serial_number: str) -> DeviceSnapshot:
         self._fail_read("validate_device")
-        device = self._devices.get((serial_number, customer_ref))
+        scope_key = self._scope_key(scope)
+        device = self._devices.get((*scope_key, serial_number))
         if device is None:
             raise NotFound("device not found")
         return device.model_copy(deep=True)
 
-    def get_warranty_status(self, *, device_ref: str) -> WarrantySnapshot:
+    def get_warranty_status(self, *, scope: SupportScope, device_ref: str) -> WarrantySnapshot:
         self._fail_read("get_warranty_status")
+        self._require_device(scope, device_ref)
         warranty = self._warranties.get(device_ref)
         if warranty is None:
             raise NotFound("device not found")
         return warranty.model_copy(deep=True)
 
-    def draft_repair_ticket(self, *, device_ref: str, issue_code: str) -> RepairDraft:
+    def draft_repair_ticket(self, *, scope: SupportScope, device_ref: str, issue_code: str) -> RepairDraft:
         self._fail_read("draft_repair_ticket")
-        if device_ref not in self._warranties:
-            raise NotFound("device not found")
+        self._require_device(scope, device_ref)
         summaries = {
             "NO_CHARGE": "Device does not charge",
             "SCREEN_DAMAGE": "Screen is damaged",
@@ -109,17 +126,22 @@ class MockSupportConnector:
         except (KeyError, ValidationError) as exc:
             raise ValueError("unsupported issue code") from exc
 
-    def create_repair_ticket(self, *, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
+    def create_repair_ticket(self, *, scope: SupportScope, draft: RepairDraft, idempotency_key: str) -> RepairTicket:
         if not isinstance(draft, RepairDraft):
             raise ValueError("draft must be a RepairDraft")
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128:
             raise ValueError("invalid idempotency key")
+        self._require_device(scope, draft.device_ref)
+        scope_key = self._scope_key(scope)
+        scoped_idempotency_key = (*scope_key, idempotency_key)
         canonical = json.dumps(
             draft.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
         )
-        digest = hashlib.sha256((idempotency_key + "\n" + canonical).encode()).hexdigest()
+        digest = hashlib.sha256(
+            ("\n".join((*scope_key, idempotency_key, canonical))).encode()
+        ).hexdigest()
         with self._lock:
-            existing = self._tickets_by_key.get(idempotency_key)
+            existing = self._tickets_by_key.get(scoped_idempotency_key)
             if existing is not None:
                 existing_digest, ticket = existing
                 if existing_digest != digest:
@@ -136,26 +158,28 @@ class MockSupportConnector:
                 status="created",
                 created_at=self._clock(),
             )
-            self._tickets_by_key[idempotency_key] = (digest, ticket)
+            self._tickets_by_key[scoped_idempotency_key] = (digest, ticket)
             self._tickets_by_id[ticket.ticket_id] = ticket
+            self._ticket_owners[ticket.ticket_id] = scope_key
             if (
                 self._failure_modes.get("create_repair_ticket") == "uncertain-write"
-                and idempotency_key not in self._uncertain_reported
+                and scoped_idempotency_key not in self._uncertain_reported
             ):
-                self._uncertain_reported.add(idempotency_key)
+                self._uncertain_reported.add(scoped_idempotency_key)
                 raise UncertainWrite("write outcome is uncertain; retry by idempotency key")
             return ticket.model_copy(deep=True)
 
-    def get_repair_ticket(self, *, ticket_id: str) -> RepairTicket:
+    def get_repair_ticket(self, *, scope: SupportScope, ticket_id: str) -> RepairTicket:
         self._fail_read("get_repair_ticket")
         with self._lock:
             ticket = self._tickets_by_id.get(ticket_id)
-            if ticket is None:
+            if ticket is None or self._ticket_owners.get(ticket_id) != self._scope_key(scope):
                 raise NotFound("repair ticket not found")
             return ticket.model_copy(deep=True)
 
-    def search_knowledge(self, *, query: str, limit: int = 5) -> tuple[KnowledgeHit, ...]:
+    def search_knowledge(self, *, scope: SupportScope, query: str, limit: int = 5) -> tuple[KnowledgeHit, ...]:
         self._fail_read("search_knowledge")
+        self._scope_key(scope)
         if not isinstance(query, str) or not query.strip() or not 1 <= limit <= 20:
             raise ValueError("invalid knowledge search")
         terms = frozenset(query.lower().split())
@@ -172,9 +196,10 @@ class MockSupportConnector:
             hits.append(KnowledgeHit(article_id=article_id, title=title, snippet=snippet, score=score))
         return tuple(sorted(hits, key=lambda hit: (-hit.score, hit.article_id))[:limit])
 
-    def request_human_handoff(self, *, reason_code: str, summary: str) -> HandoffReceipt:
+    def request_human_handoff(self, *, scope: SupportScope, reason_code: str, summary: str) -> HandoffReceipt:
         self._fail_read("request_human_handoff")
-        digest = hashlib.sha256((reason_code + "\n" + summary).encode()).hexdigest()
+        scope_key = self._scope_key(scope)
+        digest = hashlib.sha256(("\n".join((*scope_key, reason_code, summary))).encode()).hexdigest()
         return HandoffReceipt(
             handoff_id=f"H-{digest[:20]}",
             status="requested",

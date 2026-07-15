@@ -12,6 +12,7 @@ from connectors.base import (
     KnowledgeHit,
     RepairDraft,
     RepairTicket,
+    SupportScope,
     SupportConnector,
     WarrantySnapshot,
 )
@@ -22,6 +23,12 @@ from tools.registry import ToolRegistry
 
 class ToolInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class SupportExecutionContext(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    scope: SupportScope
+    idempotency_key: Annotated[str, Field(min_length=1, max_length=128)] | None = None
 
 
 class SearchKnowledgeInput(ToolInput):
@@ -36,7 +43,6 @@ class KnowledgeResults(BaseModel):
 
 class ValidateDeviceInput(ToolInput):
     serial_number: Annotated[str, Field(min_length=1, max_length=64)]
-    customer_ref: Annotated[str, Field(min_length=1, max_length=128)]
 
 
 class WarrantyInput(ToolInput):
@@ -66,26 +72,28 @@ class HandoffInput(ToolInput):
 def build_support_tool_registry(connector: SupportConnector) -> ToolRegistry:
     registry = ToolRegistry()
 
-    def search(request: SearchKnowledgeInput) -> KnowledgeResults:
-        return KnowledgeResults(hits=connector.search_knowledge(query=request.query, limit=request.limit))
+    def search(request: SearchKnowledgeInput, *, execution_context: SupportExecutionContext) -> KnowledgeResults:
+        return KnowledgeResults(hits=connector.search_knowledge(scope=execution_context.scope, query=request.query, limit=request.limit))
 
-    def validate(request: ValidateDeviceInput) -> DeviceSnapshot:
-        return connector.validate_device(serial_number=request.serial_number, customer_ref=request.customer_ref)
+    def validate(request: ValidateDeviceInput, *, execution_context: SupportExecutionContext) -> DeviceSnapshot:
+        return connector.validate_device(scope=execution_context.scope, serial_number=request.serial_number)
 
-    def warranty(request: WarrantyInput) -> WarrantySnapshot:
-        return connector.get_warranty_status(device_ref=request.device_ref)
+    def warranty(request: WarrantyInput, *, execution_context: SupportExecutionContext) -> WarrantySnapshot:
+        return connector.get_warranty_status(scope=execution_context.scope, device_ref=request.device_ref)
 
-    def draft(request: DraftRepairInput) -> RepairDraft:
-        return connector.draft_repair_ticket(device_ref=request.device_ref, issue_code=request.issue_code)
+    def draft(request: DraftRepairInput, *, execution_context: SupportExecutionContext) -> RepairDraft:
+        return connector.draft_repair_ticket(scope=execution_context.scope, device_ref=request.device_ref, issue_code=request.issue_code)
 
-    def create(request: CreateRepairInput, *, idempotency_key: str) -> RepairTicket:
-        return connector.create_repair_ticket(draft=request.draft, idempotency_key=idempotency_key)
+    def create(request: CreateRepairInput, *, execution_context: SupportExecutionContext) -> RepairTicket:
+        if execution_context.idempotency_key is None:
+            raise ValueError("trusted execution context requires idempotency key")
+        return connector.create_repair_ticket(scope=execution_context.scope, draft=request.draft, idempotency_key=execution_context.idempotency_key)
 
-    def get_ticket(request: GetRepairInput) -> RepairTicket:
-        return connector.get_repair_ticket(ticket_id=request.ticket_id)
+    def get_ticket(request: GetRepairInput, *, execution_context: SupportExecutionContext) -> RepairTicket:
+        return connector.get_repair_ticket(scope=execution_context.scope, ticket_id=request.ticket_id)
 
-    def handoff(request: HandoffInput) -> HandoffReceipt:
-        return connector.request_human_handoff(reason_code=request.reason_code, summary=request.summary)
+    def handoff(request: HandoffInput, *, execution_context: SupportExecutionContext) -> HandoffReceipt:
+        return connector.request_human_handoff(scope=execution_context.scope, reason_code=request.reason_code, summary=request.summary)
 
     definitions = (
         ToolDefinition("search_knowledge", RiskLevel.PASSTHROUGH, search, input_model=SearchKnowledgeInput, output_model=KnowledgeResults, allowed_states={CaseState.COLLECTING_CONTEXT, CaseState.DIAGNOSING}),
@@ -103,4 +111,4 @@ def build_support_tool_registry(connector: SupportConnector) -> ToolRegistry:
     return registry
 
 
-__all__ = ["build_support_tool_registry"]
+__all__ = ["SupportExecutionContext", "build_support_tool_registry"]
