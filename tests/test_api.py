@@ -2,8 +2,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from werkzeug.security import generate_password_hash
 
 from app_factory import build_default_app, create_app
+from identity.repository import SQLiteIdentityRepository
+from identity.service import IdentityService
 from settings import Settings
 
 
@@ -52,9 +55,23 @@ def _settings(tmp_path):
 
 
 def _client(tmp_path):
-    app = create_app(_settings(tmp_path), FakeService(), FakeConversations(), FakeKnowledgeRepository())
+    settings = _settings(tmp_path)
+    repository = SQLiteIdentityRepository(tmp_path / "identity.sqlite3")
+    repository.create_user(
+        "tester@example.com", generate_password_hash("test-password"), {"admin"}
+    )
+    identity = IdentityService(repository, session_hours=settings.auth_session_hours)
+    app = create_app(
+        settings, FakeService(), FakeConversations(), FakeKnowledgeRepository(), identity
+    )
     app.config["TESTING"] = True
-    return app.test_client()
+    client = app.test_client()
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "tester@example.com", "password": "test-password"},
+    )
+    client.csrf_headers = {"X-CSRF-Token": response.get_json()["csrf_token"]}
+    return client
 
 
 def test_health_and_index(tmp_path):
@@ -70,7 +87,11 @@ def test_health_and_index(tmp_path):
 def test_chat_returns_citations(tmp_path):
     client = _client(tmp_path)
 
-    response = client.post("/api/chat", json={"message": "iPhone 无法充电"})
+    response = client.post(
+        "/api/chat",
+        json={"message": "iPhone 无法充电"},
+        headers=client.csrf_headers,
+    )
 
     assert response.status_code == 200
     assert response.get_json()["citations"][0]["url"].startswith("https://support.apple.com/")
@@ -79,9 +100,23 @@ def test_chat_returns_citations(tmp_path):
 def test_chat_validates_json_and_message(tmp_path):
     client = _client(tmp_path)
 
-    assert client.post("/api/chat", data="not-json", content_type="text/plain").status_code == 415
-    assert client.post("/api/chat", json={"message": "  "}).status_code == 400
-    assert client.post("/api/chat", json={"message": "x", "session_id": "bad"}).status_code == 400
+    headers = client.csrf_headers
+    assert (
+        client.post(
+            "/api/chat", data="not-json", content_type="text/plain", headers=headers
+        ).status_code
+        == 415
+    )
+    assert (
+        client.post("/api/chat", json={"message": "  "}, headers=headers).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/chat", json={"message": "x", "session_id": "bad"}, headers=headers
+        ).status_code
+        == 400
+    )
 
 
 def test_sessions_and_sources_routes(tmp_path):
@@ -90,7 +125,12 @@ def test_sessions_and_sources_routes(tmp_path):
 
     assert client.get("/api/sessions").status_code == 200
     assert client.get(f"/api/sessions/{session_id}").status_code == 200
-    assert client.delete(f"/api/sessions/{session_id}").status_code == 200
+    assert (
+        client.delete(
+            f"/api/sessions/{session_id}", headers=client.csrf_headers
+        ).status_code
+        == 200
+    )
     assert client.get("/api/knowledge/sources").get_json()["sources"][0]["brand"] == "apple"
 
 
@@ -109,13 +149,14 @@ def test_create_app_rejects_partial_dependency_injection(tmp_path):
 def test_new_session_id_is_accepted_by_chat(tmp_path):
     client = _client(tmp_path)
 
-    new_session = client.post("/api/new_session")
+    new_session = client.post("/api/new_session", headers=client.csrf_headers)
     assert new_session.status_code == 200
     session_id = new_session.get_json()["session_id"]
 
     response = client.post(
         "/api/chat",
         json={"message": "iPhone cannot charge", "session_id": session_id},
+        headers=client.csrf_headers,
     )
 
     assert response.status_code == 200

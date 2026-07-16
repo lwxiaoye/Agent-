@@ -11,6 +11,9 @@ from werkzeug.exceptions import BadRequest, HTTPException, RequestEntityTooLarge
 
 from conversation_repository import ConversationError, SQLiteConversationRepository
 from customer_service import CustomerService, DeepSeekClient
+from identity.http import register_identity_http, require_auth, require_csrf
+from identity.repository import SQLiteIdentityRepository
+from identity.service import IdentityService
 from knowledge.embeddings import BgeEmbeddingService
 from knowledge.repository import ChromaKnowledgeRepository
 from knowledge.service import KnowledgeService
@@ -27,14 +30,15 @@ def create_app(
     service=None,
     conversations=None,
     knowledge_repository=None,
+    identity_service=None,
 ) -> Flask:
-    dependencies = (settings, service, conversations, knowledge_repository)
+    dependencies = (settings, service, conversations, knowledge_repository, identity_service)
     if all(dependency is None for dependency in dependencies):
         return build_default_app()
     if any(dependency is None for dependency in dependencies):
         raise TypeError(
             "create_app requires either no arguments or all dependencies: "
-            "settings, service, conversations, and knowledge_repository"
+            "settings, service, conversations, knowledge_repository, and identity_service"
         )
 
     app = Flask(__name__)
@@ -42,6 +46,12 @@ def create_app(
         SECRET_KEY=settings.flask_secret_key or "development-only-secret",
         MAX_CONTENT_LENGTH=settings.max_request_bytes,
         JSON_AS_ASCII=False,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=settings.app_env == "production",
+    )
+    register_identity_http(
+        app, identity_service, secure_cookie=settings.app_env == "production"
     )
 
     @app.after_request
@@ -70,6 +80,8 @@ def create_app(
         return jsonify({"status": "ok" if ok else "error", "components": components}), 200 if ok else 503
 
     @app.post("/api/chat")
+    @require_auth
+    @require_csrf
     def chat():
         if not request.is_json:
             raise UnsupportedMediaType("Content-Type must be application/json")
@@ -90,14 +102,18 @@ def create_app(
         return jsonify(service.handle(message.strip(), session_id))
 
     @app.post("/api/new_session")
+    @require_auth
+    @require_csrf
     def new_session():
         return jsonify({"session_id": conversations.create_session()})
 
     @app.get("/api/sessions")
+    @require_auth
     def sessions_list():
         return jsonify({"sessions": conversations.list_sessions()})
 
     @app.get("/api/sessions/<uuid:session_id>")
+    @require_auth
     def session_detail(session_id):
         item = conversations.get_session(str(session_id))
         if item is None:
@@ -105,16 +121,20 @@ def create_app(
         return jsonify({"session": item})
 
     @app.delete("/api/sessions/<uuid:session_id>")
+    @require_auth
+    @require_csrf
     def session_delete(session_id):
         if not conversations.delete_session(str(session_id)):
             return jsonify({"error": "session not found"}), 404
         return jsonify({"message": "会话删除成功"})
 
     @app.get("/api/knowledge/sources")
+    @require_auth
     def knowledge_sources():
         return jsonify({"sources": knowledge_repository.list_sources()})
 
     @app.get("/api/test")
+    @require_auth
     def compatibility_test():
         health = knowledge_repository.health()
         return jsonify({"health_check": 200, "knowledge": health})
@@ -192,6 +212,14 @@ def build_default_app(settings: Settings | None = None, *, rebuild_knowledge: bo
     conversations = SQLiteConversationRepository(
         settings.database_path, max_message_chars=settings.max_message_chars
     )
+    identity_repository = SQLiteIdentityRepository(settings.database_path)
+    identity_service = IdentityService(
+        identity_repository, session_hours=settings.auth_session_hours
+    )
+    if settings.bootstrap_admin_email and settings.bootstrap_admin_password:
+        identity_service.bootstrap_admin(
+            settings.bootstrap_admin_email, settings.bootstrap_admin_password
+        )
     llm = DeepSeekClient(
         api_key=settings.deepseek_api_key,
         base_url=settings.deepseek_base_url,
@@ -199,4 +227,10 @@ def build_default_app(settings: Settings | None = None, *, rebuild_knowledge: bo
         timeout=settings.http_timeout,
         max_retries=settings.http_max_retries,
     )
-    return create_app(settings, CustomerService(knowledge, conversations, llm), conversations, repository)
+    return create_app(
+        settings,
+        CustomerService(knowledge, conversations, llm),
+        conversations,
+        repository,
+        identity_service,
+    )
