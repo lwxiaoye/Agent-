@@ -2,6 +2,7 @@ import hashlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Barrier
 
 import pytest
 from flask import jsonify
@@ -201,6 +202,47 @@ def test_login_rate_limit_is_atomic_across_independent_sqlite_limiters(tmp_path)
 
     assert results.count("reserved") == 3
     assert results.count("limited") == 9
+
+
+def test_login_rate_limit_initializes_concurrently_on_a_fresh_database(tmp_path):
+    database = tmp_path / "identity.sqlite3"
+    workers = 16
+    barrier = Barrier(workers)
+
+    def initialize(index):
+        barrier.wait()
+        limiter = make_login_limiter(database)
+        limiter.reserve(f"user-{index}@example.com", f"203.0.113.{index + 1}")
+        return limiter.tracked_bucket_count
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        counts = list(executor.map(initialize, range(workers)))
+
+    assert len(counts) == workers
+    assert make_login_limiter(database).tracked_bucket_count == workers * 2
+
+
+def test_login_rate_limit_rejects_an_incompatible_owned_table(tmp_path):
+    database = tmp_path / "identity.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE login_rate_limit_buckets (bucket_key TEXT PRIMARY KEY)"
+        )
+
+    with pytest.raises(RuntimeError, match="login rate limit schema is incompatible"):
+        make_login_limiter(database)
+
+
+def test_login_rate_limit_releases_database_file_without_garbage_collection(tmp_path):
+    database = tmp_path / "identity.sqlite3"
+    limiter = make_login_limiter(database)
+    reservation = limiter.reserve("admin@example.com", "203.0.113.10")
+    limiter.record_success(reservation)
+    assert limiter.tracked_bucket_count == 0
+
+    renamed = tmp_path / "renamed.sqlite3"
+    database.rename(renamed)
+    renamed.unlink()
 
 
 def test_login_rate_limit_expires_and_cleans_bounded_storage(tmp_path):
