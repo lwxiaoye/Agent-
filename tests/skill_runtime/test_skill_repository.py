@@ -46,6 +46,56 @@ def approve(repo, version="1.0.0"):
     return repo.approve("search", version, actor_user_id="admin")
 
 
+def forge_subset_approval_state(database, target_state):
+    """Simulate pre-hardening corruption while restoring canonical triggers."""
+    with sqlite3.connect(database) as connection:
+        trigger_names = (
+            "skill_permissions_no_delete",
+            "skill_approvals_valid_insert",
+            "skill_versions_valid_state_transition",
+        )
+        trigger_sql = {
+            name: connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (name,),
+            ).fetchone()[0]
+            for name in trigger_names
+        }
+        connection.execute("DROP TRIGGER skill_permissions_no_delete")
+        connection.execute(
+            "DELETE FROM skill_permissions WHERE permission='network:none'"
+        )
+        connection.execute(trigger_sql["skill_permissions_no_delete"])
+        connection.execute("DROP TRIGGER skill_approvals_valid_insert")
+        connection.execute("DROP TRIGGER skill_versions_valid_state_transition")
+        row = connection.execute(
+            """
+            SELECT content_digest, package_digest FROM skill_versions
+            WHERE skill_id='search' AND version='1.0.0'
+            """
+        ).fetchone()
+        connection.execute(
+            """
+            INSERT INTO skill_approvals(
+                skill_id, version, actor_user_id, approved_at, content_digest,
+                package_digest, permissions_json
+            ) VALUES ('search', '1.0.0', 'admin', ?, ?, ?, ?)
+            """,
+            (
+                "2026-07-16T00:00:00+00:00",
+                row[0],
+                row[1],
+                '["filesystem:temp"]',
+            ),
+        )
+        connection.execute(
+            "UPDATE skill_versions SET state=? WHERE skill_id='search' AND version='1.0.0'",
+            (target_state,),
+        )
+        connection.execute(trigger_sql["skill_approvals_valid_insert"])
+        connection.execute(trigger_sql["skill_versions_valid_state_transition"])
+
+
 def test_stage_is_idempotent_and_reconstructs_an_immutable_record(tmp_path):
     repo = SQLiteSkillRepository(tmp_path / "app.sqlite3")
     original = manifest()
@@ -147,6 +197,79 @@ def test_approval_snapshots_actor_content_digest_package_and_permissions(tmp_pat
     assert len(row[2]) == 64
     assert row[3] == "a" * 64
     assert row[4] == '["filesystem:temp","network:none"]'
+
+
+def test_approval_rejects_manifest_identity_that_differs_from_row_keys(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO skills(skill_id, created_at) SELECT 'forged', created_at FROM skills"
+        )
+        connection.execute(
+            """
+            INSERT INTO skill_versions(
+                skill_id, version, state, manifest_json, content_digest,
+                package_digest, source_json, staged_at, updated_at
+            )
+            SELECT 'forged', version, state, manifest_json, content_digest,
+                   package_digest, source_json, staged_at, updated_at
+            FROM skill_versions WHERE skill_id='search' AND version='1.0.0'
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO skill_permissions(skill_id, version, permission)
+            SELECT 'forged', version, permission FROM skill_permissions
+            WHERE skill_id='search' AND version='1.0.0'
+            """
+        )
+
+    repo.submit_for_approval("forged", "1.0.0")
+    with pytest.raises(SkillStateError, match="manifest identity"):
+        repo.approve("forged", "1.0.0", "admin")
+
+
+def test_approval_rejects_persisted_permissions_that_are_manifest_subset(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+    with sqlite3.connect(database) as connection:
+        trigger_sql = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type='trigger' AND name='skill_permissions_no_delete'
+            """
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER skill_permissions_no_delete")
+        connection.execute(
+            "DELETE FROM skill_permissions WHERE permission='network:none'"
+        )
+        connection.execute(trigger_sql)
+
+    repo.submit_for_approval("search", "1.0.0")
+    with pytest.raises(SkillStateError, match="manifest permissions"):
+        repo.approve("search", "1.0.0", "admin")
+
+
+def test_enable_rejects_approved_version_with_subset_permission_snapshot(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+    forge_subset_approval_state(database, "APPROVED")
+
+    with pytest.raises(SkillStateError, match="manifest permissions"):
+        repo.enable("search", "1.0.0", "admin")
+
+
+def test_list_callable_excludes_enabled_version_with_subset_permissions(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+    forge_subset_approval_state(database, "ENABLED")
+
+    assert repo.list_callable() == []
 
 
 def test_enabling_new_version_atomically_disables_old_and_rollback_reactivates_it(tmp_path):
@@ -304,6 +427,10 @@ def test_initialization_rejects_separate_foreign_keys_in_place_of_composite_key(
             "CREATE UNIQUE INDEX uq_skill_enabled ON skill_versions(skill_id) "
             "WHERE state IN ('ENABLED')"
         ),
+        (
+            "CREATE UNIQUE INDEX uq_skill_enabled ON skill_versions(skill_id) "
+            "WHERE state = 'enabled'"
+        ),
     ],
 )
 def test_initialization_rejects_incompatible_enabled_unique_index(tmp_path, replacement):
@@ -332,6 +459,21 @@ def test_initialization_rejects_lifecycle_check_with_extra_state(tmp_path):
         connection.execute(incompatible)
 
     with pytest.raises(SkillStateError, match="skill_versions"):
+        SQLiteSkillRepository(database)
+
+
+def test_initialization_rejects_lowercase_lifecycle_literal(tmp_path):
+    source_database = tmp_path / "source.sqlite3"
+    SQLiteSkillRepository(source_database)
+    with sqlite3.connect(source_database) as connection:
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='skill_versions'"
+        ).fetchone()[0]
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(definition.replace("'STAGED'", "'staged'", 1))
+
+    with pytest.raises(SkillStateError, match="lifecycle"):
         SQLiteSkillRepository(database)
 
 
@@ -542,6 +684,28 @@ def test_initialization_rejects_same_name_noop_trigger(
         )
 
     with pytest.raises(SkillStateError, match=trigger_name):
+        SQLiteSkillRepository(database)
+
+
+def test_initialization_rejects_trigger_with_case_changed_quoted_literal(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    SQLiteSkillRepository(database)
+    with sqlite3.connect(database) as connection:
+        trigger_sql = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type='trigger' AND name='skill_approvals_no_update'
+            """
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER skill_approvals_no_update")
+        connection.execute(
+            trigger_sql.replace(
+                "'skill approvals are append-only'",
+                "'Skill approvals are append-only'",
+            )
+        )
+
+    with pytest.raises(SkillStateError, match="skill_approvals_no_update"):
         SQLiteSkillRepository(database)
 
 

@@ -194,6 +194,20 @@ class SQLiteSkillRepository:
                       AND version_record.state = 'PENDING_APPROVAL'
                       AND version_record.content_digest = NEW.content_digest
                       AND version_record.package_digest = NEW.package_digest
+                      AND json_extract(version_record.manifest_json, '$.skill_id')
+                          = NEW.skill_id
+                      AND json_extract(version_record.manifest_json, '$.version')
+                          = NEW.version
+                      AND NEW.permissions_json = (
+                        SELECT json_group_array(permission)
+                        FROM (
+                            SELECT value AS permission
+                            FROM json_each(
+                                version_record.manifest_json, '$.permissions'
+                            )
+                            ORDER BY value
+                        )
+                      )
                 )
                 AND NEW.permissions_json = (
                     SELECT json_group_array(permission)
@@ -300,6 +314,28 @@ class SQLiteSkillRepository:
                 OR (OLD.state = 'ENABLED' AND NEW.state = 'DISABLED')
                 OR (OLD.state = 'DISABLED' AND NEW.state = 'ENABLED')
                 );
+                SELECT RAISE(ABORT, 'missing valid skill approval snapshot')
+                WHERE NEW.state IN ('APPROVED', 'ENABLED')
+                  AND (
+                    json_extract(NEW.manifest_json, '$.skill_id') IS NOT NEW.skill_id
+                    OR json_extract(NEW.manifest_json, '$.version') IS NOT NEW.version
+                    OR (
+                        SELECT json_group_array(permission)
+                        FROM (
+                            SELECT value AS permission
+                            FROM json_each(NEW.manifest_json, '$.permissions')
+                            ORDER BY value
+                        )
+                    ) IS NOT (
+                        SELECT json_group_array(permission)
+                        FROM (
+                            SELECT permission FROM skill_permissions
+                            WHERE skill_id = NEW.skill_id
+                              AND version = NEW.version
+                            ORDER BY permission
+                        )
+                    )
+                  );
                 SELECT RAISE(ABORT, 'missing valid skill approval snapshot')
                 WHERE NEW.state IN ('APPROVED', 'ENABLED')
                   AND NOT EXISTS (
@@ -638,7 +674,76 @@ class SQLiteSkillRepository:
 
     @staticmethod
     def _normalize_sql(value: str) -> str:
-        return " ".join(value.strip().rstrip(";").upper().split())
+        """Canonicalize SQL syntax without changing quoted values.
+
+        SQLite preserves spelling in ``sqlite_master.sql``. SQL keywords and
+        identifiers are case-insensitive, while quoted lifecycle values and
+        trigger messages are data whose case is security-relevant. A small
+        lexer gives schema comparisons the right behavior without attempting
+        to execute or fully parse untrusted schema text.
+        """
+
+        tokens: list[str] = []
+        index = 0
+        length = len(value)
+        punctuation = frozenset("(),;.+-*/%=<>")
+        while index < length:
+            character = value[index]
+            if character.isspace():
+                index += 1
+                continue
+            if value.startswith("--", index):
+                newline = value.find("\n", index + 2)
+                index = length if newline < 0 else newline + 1
+                continue
+            if value.startswith("/*", index):
+                end = value.find("*/", index + 2)
+                index = length if end < 0 else end + 2
+                continue
+            if character in {"'", '"', "`"}:
+                quote = character
+                start = index
+                index += 1
+                while index < length:
+                    if value[index] != quote:
+                        index += 1
+                        continue
+                    if index + 1 < length and value[index + 1] == quote:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                tokens.append(value[start:index])
+                continue
+            if character == "[":
+                start = index
+                end = value.find("]", index + 1)
+                index = length if end < 0 else end + 1
+                tokens.append(value[start:index])
+                continue
+            if character in punctuation:
+                operator = value[index : index + 2]
+                if operator in {"<>", "<=", ">=", "!=", "==", "||"}:
+                    tokens.append(operator)
+                    index += 2
+                else:
+                    tokens.append(character)
+                    index += 1
+                continue
+            start = index
+            while (
+                index < length
+                and not value[index].isspace()
+                and value[index] not in punctuation
+                and value[index] not in {"'", '"', "`", "["}
+                and not value.startswith("--", index)
+                and not value.startswith("/*", index)
+            ):
+                index += 1
+            tokens.append(value[start:index].upper())
+        if tokens and tokens[-1] == ";":
+            tokens.pop()
+        return " ".join(tokens)
 
     def stage_version(
         self, manifest: SkillManifest, package_digest: str, source: dict[str, Any]
@@ -716,16 +821,7 @@ class SQLiteSkillRepository:
             row = self._require_state(
                 connection, skill_id, version, "PENDING_APPROVAL"
             )
-            permissions = [
-                item["permission"]
-                for item in connection.execute(
-                    """
-                    SELECT permission FROM skill_permissions
-                    WHERE skill_id = ? AND version = ? ORDER BY permission
-                    """,
-                    (skill_id, version),
-                ).fetchall()
-            ]
+            _, permissions = self._require_manifest_integrity(connection, row)
             now = self._now_text()
             connection.execute(
                 """
@@ -760,7 +856,8 @@ class SQLiteSkillRepository:
         self._nonempty(actor_user_id, "actor_user_id")
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._require_state(connection, skill_id, version, "APPROVED")
+            approved = self._require_state(connection, skill_id, version, "APPROVED")
+            self._require_manifest_integrity(connection, approved)
             now = self._now_text()
             connection.execute(
                 """
@@ -791,6 +888,7 @@ class SQLiteSkillRepository:
                     f"Skill {skill_id} version {target_version} in state "
                     f"{target['state']} cannot be rolled back"
                 )
+            self._require_manifest_integrity(connection, target)
             now = self._now_text()
             connection.execute(
                 """
@@ -827,7 +925,7 @@ class SQLiteSkillRepository:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT version_record.manifest_json
+                SELECT version_record.*
                 FROM skill_versions AS version_record
                 WHERE version_record.state = 'ENABLED'
                   AND EXISTS (
@@ -851,7 +949,14 @@ class SQLiteSkillRepository:
                 """,
                 (limit, offset),
             ).fetchall()
-        return [SkillManifest.model_validate_json(row["manifest_json"]) for row in rows]
+            manifests: list[SkillManifest] = []
+            for row in rows:
+                try:
+                    manifest, _ = self._require_manifest_integrity(connection, row)
+                except SkillStateError:
+                    continue
+                manifests.append(manifest)
+        return manifests
 
     def append_invocation(
         self,
@@ -982,6 +1087,33 @@ class SQLiteSkillRepository:
         if row is None:
             raise SkillStateError(f"Skill {skill_id} version {version} was not found")
         return row
+
+    def _require_manifest_integrity(
+        self, connection: sqlite3.Connection, row: sqlite3.Row
+    ) -> tuple[SkillManifest, list[str]]:
+        try:
+            manifest = SkillManifest.model_validate_json(row["manifest_json"])
+        except (TypeError, ValueError) as exc:
+            raise SkillStateError("Skill version has an invalid persisted manifest") from exc
+        if manifest.skill_id != row["skill_id"] or manifest.version != row["version"]:
+            raise SkillStateError(
+                "Skill version manifest identity does not match its registry keys"
+            )
+        permissions = [
+            item["permission"]
+            for item in connection.execute(
+                """
+                SELECT permission FROM skill_permissions
+                WHERE skill_id = ? AND version = ? ORDER BY permission
+                """,
+                (row["skill_id"], row["version"]),
+            ).fetchall()
+        ]
+        if permissions != sorted(manifest.permissions):
+            raise SkillStateError(
+                "Skill version persisted permissions do not match manifest permissions"
+            )
+        return manifest, permissions
 
     @staticmethod
     def _record_from_row(row: sqlite3.Row) -> SkillVersionRecord:
