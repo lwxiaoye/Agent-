@@ -1,13 +1,18 @@
 import hashlib
 import sqlite3
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from identity.models import AuthenticatedUser
-from identity.repository import IdentityError, SQLiteIdentityRepository
+from identity.repository import (
+    IdentityError,
+    SQLiteIdentityRepository,
+    generate_session_token,
+)
 
 
 def test_authenticated_user_is_frozen_and_checks_roles():
@@ -38,11 +43,12 @@ def test_create_user_normalizes_email_assigns_uuid_and_roles(tmp_path):
 
 def test_public_creation_methods_accept_positional_contract_arguments(tmp_path):
     repo = SQLiteIdentityRepository(tmp_path / "app.sqlite3")
+    raw_token = generate_session_token()
 
     user = repo.create_user("owner@example.com", "password-hash", {"user"})
-    repo.create_session(user.user_id, "strong-raw-session-token-1234", 12)
+    repo.create_session(user.user_id, raw_token, 12)
 
-    assert repo.resolve_session("strong-raw-session-token-1234") == user
+    assert repo.resolve_session(raw_token) == user
 
 
 @pytest.mark.parametrize("email", ["", "   ", "not-an-email", "missing@", "@missing.test"])
@@ -80,7 +86,7 @@ def test_session_hashes_token_and_persists_across_repository_instances(tmp_path)
     database = tmp_path / "app.sqlite3"
     repo = SQLiteIdentityRepository(database)
     user = repo.create_user("owner@example.com", "password-hash", roles={"admin"})
-    raw_token = "strong-raw-session-token-1234"
+    raw_token = generate_session_token()
 
     repo.create_session(user.user_id, raw_token, ttl_hours=12)
 
@@ -97,28 +103,31 @@ def test_session_rejects_unknown_user_and_weak_token(tmp_path):
     repo = SQLiteIdentityRepository(tmp_path / "app.sqlite3")
 
     with pytest.raises(IdentityError, match="user"):
-        repo.create_session("missing-user", "strong-raw-session-token-1234", ttl_hours=12)
+        repo.create_session("missing-user", generate_session_token(), ttl_hours=12)
 
     user = repo.create_user("owner@example.com", "password-hash", roles={"user"})
     with pytest.raises(IdentityError, match="token"):
         repo.create_session(user.user_id, "short", ttl_hours=12)
 
 
-@pytest.mark.parametrize("ttl_hours", [0, -1])
-def test_session_rejects_nonpositive_ttl(tmp_path, ttl_hours):
+@pytest.mark.parametrize(
+    "ttl_hours",
+    [True, False, 1.0, float("nan"), float("inf"), "12", None, 0, -1, 721],
+)
+def test_session_rejects_invalid_ttl(tmp_path, ttl_hours):
     repo = SQLiteIdentityRepository(tmp_path / "app.sqlite3")
     user = repo.create_user("owner@example.com", "password-hash", roles={"user"})
 
     with pytest.raises(IdentityError, match="ttl_hours"):
-        repo.create_session(user.user_id, "strong-raw-session-token-1234", ttl_hours=ttl_hours)
+        repo.create_session(user.user_id, generate_session_token(), ttl_hours=ttl_hours)
 
 
 def test_resolve_session_rejects_expired_revoked_and_unknown_tokens(tmp_path):
     database = tmp_path / "app.sqlite3"
     repo = SQLiteIdentityRepository(database)
     user = repo.create_user("owner@example.com", "password-hash", roles={"user"})
-    expired_token = "expired-session-token-1234"
-    revoked_token = "revoked-session-token-1234"
+    expired_token = generate_session_token()
+    revoked_token = generate_session_token()
     repo.create_session(user.user_id, expired_token, ttl_hours=12)
     repo.create_session(user.user_id, revoked_token, ttl_hours=12)
 
@@ -132,14 +141,15 @@ def test_resolve_session_rejects_expired_revoked_and_unknown_tokens(tmp_path):
 
     assert repo.resolve_session(expired_token) is None
     assert repo.resolve_session(revoked_token) is None
-    assert repo.resolve_session("unknown-session-token-1234") is None
+    assert repo.resolve_session(generate_session_token()) is None
 
 
 def test_revoke_session_is_idempotent(tmp_path):
     repo = SQLiteIdentityRepository(tmp_path / "app.sqlite3")
+    raw_token = generate_session_token()
 
-    repo.revoke_session("unknown-session-token-1234")
-    repo.revoke_session("unknown-session-token-1234")
+    repo.revoke_session(raw_token)
+    repo.revoke_session(raw_token)
 
 
 def test_initialization_preserves_existing_tables(tmp_path):
@@ -152,3 +162,89 @@ def test_initialization_preserves_existing_tables(tmp_path):
 
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT value FROM existing_data").fetchone() == ("keep-me",)
+
+
+def test_generated_session_tokens_are_distinct_and_format_valid(tmp_path):
+    first = generate_session_token()
+    second = generate_session_token()
+
+    assert first != second
+    assert len(first) >= 32
+    repo = SQLiteIdentityRepository(tmp_path / "app.sqlite3")
+    user = repo.create_user("owner@example.com", "password-hash", {"user"})
+    repo.create_session(user.user_id, first, 12)
+    assert repo.resolve_session(first) == user
+
+
+@pytest.mark.parametrize("raw_token", ["", "   ", "short", "a" * 15])
+def test_session_rejects_obviously_invalid_token_format(tmp_path, raw_token):
+    repo = SQLiteIdentityRepository(tmp_path / "app.sqlite3")
+    user = repo.create_user("owner@example.com", "password-hash", {"user"})
+
+    with pytest.raises(IdentityError, match="token"):
+        repo.create_session(user.user_id, raw_token, 12)
+
+
+def test_concurrent_repository_construction_is_lock_safe(tmp_path):
+    database = tmp_path / "app.sqlite3"
+
+    def construct_repeatedly():
+        for _ in range(100):
+            SQLiteIdentityRepository(database)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(construct_repeatedly) for _ in range(2)]
+        for future in futures:
+            future.result()
+
+
+@pytest.mark.parametrize(
+    ("table_name", "definition"),
+    [
+        ("users", "user_id TEXT PRIMARY KEY"),
+        ("roles", "unexpected TEXT"),
+        ("user_roles", "user_id TEXT NOT NULL"),
+        ("auth_sessions", "token_hash TEXT PRIMARY KEY"),
+        ("identity_schema_migrations", "version INTEGER PRIMARY KEY"),
+    ],
+)
+def test_initialization_rejects_incompatible_owned_table(tmp_path, table_name, definition):
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(f"CREATE TABLE {table_name} ({definition})")
+
+    with pytest.raises(IdentityError, match=table_name):
+        SQLiteIdentityRepository(database)
+
+
+def test_initialization_records_identity_schema_version(tmp_path):
+    database = tmp_path / "app.sqlite3"
+
+    SQLiteIdentityRepository(database)
+
+    with sqlite3.connect(database) as connection:
+        versions = connection.execute(
+            "SELECT version FROM identity_schema_migrations ORDER BY version"
+        ).fetchall()
+    assert versions == [(1,)]
+
+
+def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE users (
+                user_id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL CHECK (password_hash != 'rejected-hash'),
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+    repo = SQLiteIdentityRepository(database)
+
+    with pytest.raises(IdentityError, match="could not create user") as error:
+        repo.create_user("owner@example.com", "rejected-hash", {"user"})
+
+    assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
