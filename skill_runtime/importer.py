@@ -92,6 +92,11 @@ class SkillPackageImporter:
         | 0x8000  # FILE_ATTRIBUTE_INTEGRITY_STREAM
     )
     _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
+    # Win32 treats superscript 1, 2, and 3 as digits in COM/LPT device
+    # aliases (for example COM¹.txt).  NFC and casefold intentionally leave
+    # them unchanged, so normalize just these documented aliases before the
+    # reserved-name comparison instead of broadly applying NFKC to filenames.
+    _WINDOWS_DEVICE_DIGITS = str.maketrans({"¹": "1", "²": "2", "³": "3"})
     _WINDOWS_RESERVED = {
         "con",
         "prn",
@@ -240,7 +245,11 @@ class SkillPackageImporter:
                 raise PackageImportError("unsafe path in ZIP package")
             if part.endswith((" ", ".")) or ":" in part:
                 raise PackageImportError("unsafe path in ZIP package")
-            stem = part.split(".", maxsplit=1)[0].casefold()
+            stem = (
+                part.split(".", maxsplit=1)[0]
+                .casefold()
+                .translate(self._WINDOWS_DEVICE_DIGITS)
+            )
             if stem in self._WINDOWS_RESERVED:
                 raise PackageImportError("unsafe path in ZIP package")
             parts.append(part)

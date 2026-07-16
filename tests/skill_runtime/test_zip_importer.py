@@ -164,6 +164,10 @@ def test_zip_rejects_windows_safe_canonical_and_file_directory_collisions(
         "payload.py:stream",
         "CON",
         "aux.txt",
+        "COM¹.txt",
+        "com²",
+        "LPT³.log",
+        "nested/Com³.txt",
     ],
 )
 def test_zip_rejects_windows_unsafe_names(tmp_path, name):
@@ -171,6 +175,14 @@ def test_zip_rejects_windows_unsafe_names(tmp_path, name):
 
     with pytest.raises(PackageImportError, match="unsafe path"):
         SkillPackageImporter(tmp_path / "packages").import_zip(archive)
+
+
+def test_zip_does_not_over_normalize_non_device_superscripts(tmp_path):
+    archive = build_valid_zip(tmp_path, extra=[("COM⁴.txt", b"ordinary")])
+
+    imported = SkillPackageImporter(tmp_path / "packages").import_zip(archive)
+
+    assert (imported.package_dir / "COM⁴.txt").read_bytes() == b"ordinary"
 
 
 @pytest.mark.parametrize(
