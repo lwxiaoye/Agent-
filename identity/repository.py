@@ -33,14 +33,38 @@ class SQLiteIdentityRepository:
     _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
     _SCHEMA_VERSION = 1
-    _EXPECTED_COLUMNS = {
-        "users": frozenset({"user_id", "email", "password_hash", "created_at"}),
-        "roles": frozenset({"role"}),
-        "user_roles": frozenset({"user_id", "role"}),
-        "auth_sessions": frozenset(
-            {"token_hash", "user_id", "created_at", "expires_at", "revoked_at"}
+    _EXPECTED_COLUMN_DEFINITIONS = {
+        "users": {
+            "user_id": ("TEXT", False, 1),
+            "email": ("TEXT", True, 0),
+            "password_hash": ("TEXT", True, 0),
+            "created_at": ("TEXT", True, 0),
+        },
+        "roles": {"role": ("TEXT", False, 1)},
+        "user_roles": {
+            "user_id": ("TEXT", True, 1),
+            "role": ("TEXT", True, 2),
+        },
+        "auth_sessions": {
+            "token_hash": ("TEXT", False, 1),
+            "user_id": ("TEXT", True, 0),
+            "created_at": ("TEXT", True, 0),
+            "expires_at": ("TEXT", True, 0),
+            "revoked_at": ("TEXT", False, 0),
+        },
+        "identity_schema_migrations": {
+            "version": ("INTEGER", False, 1),
+            "applied_at": ("TEXT", True, 0),
+        },
+    }
+    _EXPECTED_FOREIGN_KEYS = {
+        "user_roles": frozenset(
+            {
+                ("user_id", "users", "user_id", "CASCADE"),
+                ("role", "roles", "role", "NO ACTION"),
+            }
         ),
-        "identity_schema_migrations": frozenset({"version", "applied_at"}),
+        "auth_sessions": frozenset({("user_id", "users", "user_id", "CASCADE")}),
     }
 
     def __init__(self, database_path: Path | str) -> None:
@@ -161,7 +185,7 @@ class SQLiteIdentityRepository:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        for table_name, expected in self._EXPECTED_COLUMNS.items():
+        for table_name, definitions in self._EXPECTED_COLUMN_DEFINITIONS.items():
             if table_name not in existing:
                 if existing_only:
                     continue
@@ -172,12 +196,109 @@ class SQLiteIdentityRepository:
                     f"PRAGMA table_info({table_name})"
                 ).fetchall()
             }
-            missing = expected - actual
+            missing = frozenset(definitions) - actual
             if missing:
                 missing_names = ", ".join(sorted(missing))
                 raise IdentityError(
                     f"identity table {table_name} is missing columns: {missing_names}"
                 )
+            self._validate_column_definitions(connection, table_name)
+            self._validate_table_constraints(connection, table_name)
+
+    def _validate_column_definitions(
+        self,
+        connection: sqlite3.Connection,
+        table_name: str,
+    ) -> None:
+        columns = {
+            row["name"]: row
+            for row in connection.execute(
+                f"PRAGMA table_info({table_name})"
+            ).fetchall()
+        }
+        definitions = self._EXPECTED_COLUMN_DEFINITIONS[table_name]
+        for column_name, expected in definitions.items():
+            declared_type, required_not_null, primary_key_position = expected
+            column = columns[column_name]
+            if str(column["type"]).upper() != declared_type:
+                raise IdentityError(
+                    f"identity table {table_name} column {column_name} has invalid type"
+                )
+            if required_not_null and not column["notnull"]:
+                raise IdentityError(
+                    f"identity table {table_name} column {column_name} must be NOT NULL"
+                )
+            if column["pk"] != primary_key_position:
+                raise IdentityError(
+                    f"identity table {table_name} has an invalid primary key"
+                )
+
+    def _validate_table_constraints(
+        self,
+        connection: sqlite3.Connection,
+        table_name: str,
+    ) -> None:
+        if table_name == "users" and not self._has_unique_index(
+            connection, table_name, ("email",)
+        ):
+            raise IdentityError("identity table users must have a unique email")
+
+        expected_foreign_keys = self._EXPECTED_FOREIGN_KEYS.get(table_name)
+        if expected_foreign_keys is not None:
+            actual_foreign_keys = {
+                (
+                    row["from"],
+                    row["table"],
+                    row["to"],
+                    str(row["on_delete"]).upper(),
+                )
+                for row in connection.execute(
+                    f"PRAGMA foreign_key_list({table_name})"
+                ).fetchall()
+            }
+            if not expected_foreign_keys.issubset(actual_foreign_keys):
+                raise IdentityError(
+                    f"identity table {table_name} has invalid foreign keys"
+                )
+
+        if table_name == "roles":
+            row = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'roles'"
+            ).fetchone()
+            table_sql = row["sql"] if row is not None else ""
+            role_check = re.search(
+                r"CHECK\s*\(\s*role\s+IN\s*\(\s*'(user|admin)'"
+                r"\s*,\s*'(user|admin)'\s*\)\s*\)",
+                table_sql or "",
+                flags=re.IGNORECASE,
+            )
+            if role_check is None or {
+                role_check.group(1).lower(),
+                role_check.group(2).lower(),
+            } != self._ALLOWED_ROLES:
+                raise IdentityError("identity table roles must enforce closed roles")
+
+    @staticmethod
+    def _has_unique_index(
+        connection: sqlite3.Connection,
+        table_name: str,
+        expected_columns: tuple[str, ...],
+    ) -> bool:
+        for index in connection.execute(
+            f"PRAGMA index_list({table_name})"
+        ).fetchall():
+            if not index["unique"]:
+                continue
+            index_name = str(index["name"]).replace('"', '""')
+            columns = tuple(
+                row["name"]
+                for row in connection.execute(
+                    f'PRAGMA index_info("{index_name}")'
+                ).fetchall()
+            )
+            if columns == expected_columns:
+                return True
+        return False
 
     @classmethod
     def _normalize_email(cls, email: str) -> str:

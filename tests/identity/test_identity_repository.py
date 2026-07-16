@@ -248,3 +248,95 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         repo.create_user("owner@example.com", "rejected-hash", {"user"})
 
     assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
+
+
+@pytest.mark.parametrize(
+    ("table_name", "definition"),
+    [
+        (
+            "users",
+            """
+            user_id TEXT,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+            """,
+        ),
+        (
+            "users",
+            """
+            user_id TEXT PRIMARY KEY,
+            email TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+            """,
+        ),
+        ("roles", "role TEXT PRIMARY KEY"),
+        (
+            "user_roles",
+            "user_id TEXT NOT NULL, role TEXT NOT NULL",
+        ),
+        (
+            "user_roles",
+            "user_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (user_id, role)",
+        ),
+        (
+            "auth_sessions",
+            """
+            token_hash TEXT,
+            user_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT
+            """,
+        ),
+        (
+            "auth_sessions",
+            """
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT
+            """,
+        ),
+        (
+            "users",
+            """
+            user_id TEXT PRIMARY KEY,
+            email INTEGER NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+            """,
+        ),
+        (
+            "auth_sessions",
+            """
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+            """,
+        ),
+    ],
+)
+def test_initialization_rejects_owned_tables_with_missing_constraints(
+    tmp_path, table_name, definition
+):
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(f"CREATE TABLE {table_name} ({definition})")
+
+    with pytest.raises(IdentityError, match=table_name):
+        SQLiteIdentityRepository(database)
+
+    with sqlite3.connect(database) as connection:
+        migration_table = connection.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'identity_schema_migrations'
+            """
+        ).fetchone()
+    assert migration_table is None
