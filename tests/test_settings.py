@@ -28,6 +28,18 @@ def test_settings_defaults_are_safe(monkeypatch, tmp_path):
     assert settings.web_search_max_results == 3
 
 
+def test_auth_settings_are_safe_by_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("AUTH_SESSION_HOURS", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_EMAIL", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_PASSWORD", raising=False)
+
+    settings = Settings.from_env(load_file=False)
+
+    assert settings.auth_session_hours == 12
+    assert settings.bootstrap_admin_email == ""
+
+
 def test_settings_support_legacy_openai_names(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "legacy-secret")
@@ -45,17 +57,24 @@ def test_settings_repr_redacts_api_key(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "super-secret-value")
     monkeypatch.setenv("TAVILY_API_KEY", "tavily-secret-value")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "bootstrap-secret-value")
 
     rendered = repr(Settings.from_env(load_file=False))
 
     assert "super-secret-value" not in rendered
     assert "tavily-secret-value" not in rendered
+    assert "bootstrap-secret-value" not in rendered
     assert "***" in rendered
 
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("CHROMA_PORT", "zero"), ("MAX_MESSAGE_CHARS", "0"), ("FLASK_DEBUG", "sometimes")],
+    [
+        ("CHROMA_PORT", "zero"),
+        ("MAX_MESSAGE_CHARS", "0"),
+        ("AUTH_SESSION_HOURS", "0"),
+        ("FLASK_DEBUG", "sometimes"),
+    ],
 )
 def test_settings_reject_invalid_values(monkeypatch, tmp_path, name, value):
     monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
@@ -72,6 +91,27 @@ def test_production_validation_requires_secret_key(monkeypatch, tmp_path):
 
     with pytest.raises(SettingsError, match="FLASK_SECRET_KEY"):
         Settings.from_env(load_file=False).validate()
+
+
+def test_production_rejects_partial_bootstrap_admin(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("FLASK_SECRET_KEY", "valid-production-secret")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", "Admin@Example.COM")
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_PASSWORD", raising=False)
+
+    with pytest.raises(SettingsError, match="BOOTSTRAP_ADMIN"):
+        Settings.from_env(load_file=False).validate()
+
+
+def test_bootstrap_admin_email_is_normalized(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", " Admin@Example.COM ")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "bootstrap-secret")
+
+    settings = Settings.from_env(load_file=False).validate()
+
+    assert settings.bootstrap_admin_email == "admin@example.com"
 
 
 def test_settings_reject_invalid_chroma_mode(monkeypatch, tmp_path):

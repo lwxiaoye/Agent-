@@ -43,6 +43,9 @@ class Settings:
     database_path: Path
     flask_secret_key: str
     flask_debug: bool
+    auth_session_hours: int
+    bootstrap_admin_email: str
+    bootstrap_admin_password: str
     max_message_chars: int
     max_request_bytes: int
     deepseek_api_key: str
@@ -103,6 +106,11 @@ class Settings:
             ).expanduser(),
             flask_secret_key=os.getenv("FLASK_SECRET_KEY", ""),
             flask_debug=_boolean("FLASK_DEBUG", False),
+            auth_session_hours=_positive_int("AUTH_SESSION_HOURS", 12),
+            bootstrap_admin_email=os.getenv("BOOTSTRAP_ADMIN_EMAIL", "")
+            .strip()
+            .lower(),
+            bootstrap_admin_password=os.getenv("BOOTSTRAP_ADMIN_PASSWORD", ""),
             max_message_chars=_positive_int("MAX_MESSAGE_CHARS", 4000),
             max_request_bytes=_positive_int("MAX_REQUEST_BYTES", 32768),
             deepseek_api_key=api_key,
@@ -134,6 +142,10 @@ class Settings:
             raise SettingsError(
                 "FLASK_SECRET_KEY must contain at least 16 characters in production"
             )
+        if bool(self.bootstrap_admin_email) != bool(self.bootstrap_admin_password):
+            raise SettingsError(
+                "BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD must be set together"
+            )
         if not self.deepseek_base_url.startswith(("https://", "http://")):
             raise SettingsError("DEEPSEEK_BASE_URL must be an HTTP(S) URL")
         if not self.deepseek_model.strip():
@@ -162,6 +174,9 @@ class Settings:
             **self.__dict__,
             "deepseek_api_key": "***" if self.deepseek_api_key else "",
             "tavily_api_key": "***" if self.tavily_api_key else "",
+            "bootstrap_admin_password": "***"
+            if self.bootstrap_admin_password
+            else "",
         }
         values = ", ".join(f"{key}={value!r}" for key, value in safe.items())
         return f"Settings({values})"
