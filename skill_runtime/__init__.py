@@ -10,6 +10,13 @@ from .contracts import (
     RoutingPolicy,
     SkillManifest,
 )
+from .repository import (
+    SkillExecutionEventRecord,
+    SkillInvocationRecord,
+    SkillStateError,
+    SkillVersionRecord,
+    SQLiteSkillRepository,
+)
 
 __all__ = [
     "ErrorCode",
@@ -20,4 +27,9 @@ __all__ = [
     "RouteDecision",
     "RoutingPolicy",
     "SkillManifest",
+    "SkillExecutionEventRecord",
+    "SkillInvocationRecord",
+    "SkillStateError",
+    "SkillVersionRecord",
+    "SQLiteSkillRepository",
 ]
