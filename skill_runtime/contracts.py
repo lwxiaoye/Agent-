@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     AfterValidator,
@@ -14,6 +16,7 @@ from pydantic import (
     Field,
     JsonValue,
     StringConstraints,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -102,10 +105,72 @@ PublicText = Annotated[
 ]
 
 
+class FrozenJsonMapping(Mapping[str, object]):
+    """Small, deterministic, tuple-backed immutable JSON object."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, values: Mapping[str, object]) -> None:
+        object.__setattr__(self, "_items", tuple(sorted(values.items())))
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise TypeError(f"{type(self).__name__} is immutable")
+
+    def __getitem__(self, key: str) -> object:
+        for item_key, value in self._items:
+            if item_key == key:
+                return value
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return (key for key, _ in self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> FrozenJsonMapping:
+        return self
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({dict(self._items)!r})"
+
+
+def _freeze_json(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("JSON numbers must be finite")
+    if isinstance(value, FrozenJsonMapping):
+        return value
+    if isinstance(value, Mapping):
+        return FrozenJsonMapping(
+            {str(key): _freeze_json(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def _thaw_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(item) for item in value]
+    return value
+
+
 class StrictModel(BaseModel):
     """Base class for payloads that reject unrecognized fields."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Self:
+        """Copy through validation so updates cannot bypass contract invariants."""
+        if not update:
+            return super().model_copy(deep=deep)
+        data = self.model_dump(round_trip=True)
+        data.update(update)
+        return type(self).model_validate(data)
 
 
 class RoutingPolicy(StrictModel):
@@ -138,28 +203,34 @@ class SkillManifest(StrictModel):
     detailed_description: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)
     ]
-    when_to_use: list[NonEmptyText] = Field(min_length=1, max_length=100)
-    when_not_to_use: list[NonEmptyText] = Field(min_length=1, max_length=100)
-    examples: list[NonEmptyText] = Field(max_length=100)
-    negative_examples: list[NonEmptyText] = Field(max_length=100)
+    when_to_use: tuple[NonEmptyText, ...] = Field(min_length=1, max_length=100)
+    when_not_to_use: tuple[NonEmptyText, ...] = Field(min_length=1, max_length=100)
+    examples: tuple[NonEmptyText, ...] = Field(max_length=100)
+    negative_examples: tuple[NonEmptyText, ...] = Field(max_length=100)
     input_schema: dict[str, JsonValue]
     output_schema: dict[str, JsonValue]
     entrypoint: str
-    permissions: list[Permission] = Field(min_length=1, max_length=100)
+    permissions: tuple[Permission, ...] = Field(min_length=1, max_length=100)
     resource_limits: ResourceLimits
     routing: RoutingPolicy = Field(default_factory=RoutingPolicy)
-    approved_domains: list[ApprovedDomain] = Field(default_factory=list, max_length=100)
+    approved_domains: tuple[ApprovedDomain, ...] = Field(
+        default_factory=tuple, max_length=100
+    )
 
     @field_validator("input_schema", "output_schema")
     @classmethod
     def validate_strict_object_schema(
         cls, value: dict[str, JsonValue]
-    ) -> dict[str, JsonValue]:
+    ) -> object:
         if value.get("type") != "object":
             raise ValueError("Skill schemas must describe JSON objects")
         if value.get("additionalProperties") is not False:
             raise ValueError("Skill schemas must set additionalProperties to false")
-        return value
+        return _freeze_json(value)
+
+    @field_serializer("input_schema", "output_schema")
+    def serialize_schemas(self, value: object) -> object:
+        return _thaw_json(value)
 
     @field_validator("entrypoint")
     @classmethod
@@ -209,6 +280,15 @@ class RouteDecision(StrictModel):
     reason: PublicText
     arguments: dict[str, JsonValue]
 
+    @field_validator("arguments")
+    @classmethod
+    def freeze_arguments(cls, value: dict[str, JsonValue]) -> object:
+        return _freeze_json(value)
+
+    @field_serializer("arguments")
+    def serialize_arguments(self, value: object) -> object:
+        return _thaw_json(value)
+
 
 class ExecutionEnvelope(StrictModel):
     execution_id: OpaqueId
@@ -218,12 +298,23 @@ class ExecutionEnvelope(StrictModel):
     version: Version
     package_digest: PackageDigest
     arguments: dict[str, JsonValue]
-    permissions: list[Permission] = Field(min_length=1, max_length=100)
-    approved_domains: list[ApprovedDomain] = Field(default_factory=list, max_length=100)
+    permissions: tuple[Permission, ...] = Field(min_length=1, max_length=100)
+    approved_domains: tuple[ApprovedDomain, ...] = Field(
+        default_factory=tuple, max_length=100
+    )
     resource_limits: ResourceLimits
     nonce: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     issued_at: datetime
     expires_at: datetime
+
+    @field_validator("arguments")
+    @classmethod
+    def freeze_arguments(cls, value: dict[str, JsonValue]) -> object:
+        return _freeze_json(value)
+
+    @field_serializer("arguments")
+    def serialize_arguments(self, value: object) -> object:
+        return _thaw_json(value)
 
     @model_validator(mode="after")
     def validate_envelope(self) -> ExecutionEnvelope:
@@ -233,6 +324,8 @@ class ExecutionEnvelope(StrictModel):
             raise ValueError("expires_at must be after issued_at")
         if len(self.permissions) != len(set(self.permissions)):
             raise ValueError("permissions must not contain duplicates")
+        if len(self.approved_domains) != len(set(self.approved_domains)):
+            raise ValueError("approved_domains must not contain duplicates")
 
         network_permissions = {
             permission for permission in self.permissions if permission.startswith("network:")
@@ -273,6 +366,15 @@ class ExecutionResult(StrictModel):
     duration_ms: int = Field(ge=0)
     cpu_time_ms: int = Field(ge=0)
     peak_memory_bytes: int = Field(ge=0)
+
+    @field_validator("data")
+    @classmethod
+    def freeze_data(cls, value: JsonValue | None) -> object:
+        return _freeze_json(value)
+
+    @field_serializer("data")
+    def serialize_data(self, value: object) -> object:
+        return _thaw_json(value)
 
     @model_validator(mode="after")
     def validate_error_code(self) -> ExecutionResult:

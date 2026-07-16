@@ -7,6 +7,7 @@ from skill_runtime.contracts import (
     ExecutionEnvelope,
     ExecutionResult,
     RouteDecision,
+    RoutingPolicy,
     SkillManifest,
 )
 
@@ -103,7 +104,7 @@ def test_manifest_accepts_approved_domains_only_with_network_permission() -> Non
 
     data["permissions"] = ["network:approved_domains"]
     manifest = SkillManifest.model_validate(data)
-    assert manifest.approved_domains == ["api.example.com"]
+    assert manifest.approved_domains == ("api.example.com",)
 
 
 def test_route_decision_rejects_unexpected_fields() -> None:
@@ -173,6 +174,181 @@ def test_execution_envelope_is_strict_and_requires_valid_lifetime() -> None:
     data["expires_at"] = data["issued_at"]
     with pytest.raises(ValidationError):
         ExecutionEnvelope.model_validate(data)
+
+
+def test_execution_envelope_rejects_duplicate_permissions_and_domains() -> None:
+    data = valid_envelope()
+    data["permissions"] = ["network:none", "network:none"]
+    with pytest.raises(ValidationError, match="permissions must not contain duplicates"):
+        ExecutionEnvelope.model_validate(data)
+
+    data = valid_envelope()
+    data["permissions"] = ["network:approved_domains"]
+    data["approved_domains"] = ["api.example.com", "api.example.com"]
+    with pytest.raises(ValidationError, match="approved_domains must not contain duplicates"):
+        ExecutionEnvelope.model_validate(data)
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "input_schema",
+        "output_schema",
+        "route_arguments",
+        "envelope_arguments",
+        "result_data",
+    ],
+)
+def test_json_boundaries_recursively_reject_non_finite_numbers(
+    boundary: str, non_finite: float
+) -> None:
+    nested_value = {"outer": [{"inner": non_finite}]}
+
+    with pytest.raises(ValidationError):
+        if boundary in {"input_schema", "output_schema"}:
+            data = valid_manifest()
+            schema = dict(data[boundary])
+            schema["x-security-test"] = nested_value
+            data[boundary] = schema
+            SkillManifest.model_validate(data)
+        elif boundary == "route_arguments":
+            RouteDecision(
+                skill_id="customer-search",
+                version="1.2.3",
+                confidence=0.99,
+                reason="matched customer lookup request",
+                arguments=nested_value,
+            )
+        elif boundary == "envelope_arguments":
+            data = valid_envelope()
+            data["arguments"] = nested_value
+            ExecutionEnvelope.model_validate(data)
+        else:
+            ExecutionResult(
+                execution_id="exec-123",
+                status="success",
+                data=nested_value,
+                public_message="Customer found.",
+                duration_ms=10,
+                cpu_time_ms=3,
+                peak_memory_bytes=4096,
+            )
+
+
+def test_contract_models_and_declared_collections_are_immutable() -> None:
+    data = valid_manifest()
+    data["permissions"] = ["network:approved_domains", "filesystem:temp"]
+    data["approved_domains"] = ["api.example.com"]
+    manifest = SkillManifest.model_validate(data)
+
+    with pytest.raises(ValidationError):
+        manifest.name = "Changed"
+    with pytest.raises(ValidationError):
+        manifest.routing.threshold = 0.1
+
+    for collection in (
+        manifest.permissions,
+        manifest.approved_domains,
+        manifest.examples,
+        manifest.negative_examples,
+        manifest.when_to_use,
+        manifest.when_not_to_use,
+    ):
+        with pytest.raises(AttributeError):
+            collection.append("mutation")
+
+
+def test_nested_json_values_are_deeply_immutable() -> None:
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"filters": {"states": ["active"]}},
+    )
+    envelope_data = valid_envelope()
+    envelope_data["arguments"] = {"filters": {"states": ["active"]}}
+    envelope = ExecutionEnvelope.model_validate(envelope_data)
+    result = ExecutionResult(
+        execution_id="exec-123",
+        status="success",
+        data={"records": [{"name": "Ada"}]},
+        public_message="Customer found.",
+        duration_ms=10,
+        cpu_time_ms=3,
+        peak_memory_bytes=4096,
+    )
+    manifest = SkillManifest.model_validate(valid_manifest())
+
+    for mapping in (
+        manifest.input_schema,
+        manifest.output_schema,
+        route.arguments,
+        envelope.arguments,
+        result.data,
+    ):
+        with pytest.raises(TypeError):
+            mapping["injected"] = True
+
+    for nested_list in (
+        manifest.input_schema["required"],
+        route.arguments["filters"]["states"],
+        envelope.arguments["filters"]["states"],
+        result.data["records"],
+    ):
+        with pytest.raises(AttributeError):
+            nested_list.append("mutation")
+
+    with pytest.raises(TypeError):
+        manifest.input_schema["properties"]["customer_id"]["type"] = "integer"
+
+
+def test_contract_dumps_round_trip_deterministically() -> None:
+    manifest = SkillManifest.model_validate(valid_manifest())
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"z": [2, {"b": True, "a": None}], "a": 1},
+    )
+    envelope = ExecutionEnvelope.model_validate(valid_envelope())
+    result = ExecutionResult(
+        execution_id="exec-123",
+        status="success",
+        data={"z": [2, 1], "a": {"value": True}},
+        public_message="Customer found.",
+        duration_ms=10,
+        cpu_time_ms=3,
+        peak_memory_bytes=4096,
+    )
+
+    for contract in (manifest, route, envelope, result):
+        dumped = contract.model_dump()
+        encoded = contract.model_dump_json()
+        assert type(contract).model_validate(dumped).model_dump() == dumped
+        assert type(contract).model_validate_json(encoded).model_dump_json() == encoded
+
+
+def test_model_copy_updates_are_revalidated() -> None:
+    manifest = SkillManifest.model_validate(valid_manifest())
+    routing = RoutingPolicy()
+
+    with pytest.raises(ValidationError):
+        manifest.model_copy(update={"permissions": ["host:root"]})
+    with pytest.raises(ValidationError):
+        routing.model_copy(update={"threshold": 2.0})
+
+
+def test_deep_model_copy_remains_supported_and_immutable() -> None:
+    manifest = SkillManifest.model_validate(valid_manifest())
+
+    copied = manifest.model_copy(deep=True)
+
+    assert copied == manifest
+    with pytest.raises(TypeError):
+        copied.input_schema["injected"] = True
 
 
 def test_execution_result_rejects_extra_fields() -> None:
