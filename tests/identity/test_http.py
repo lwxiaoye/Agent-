@@ -1,11 +1,13 @@
 import hashlib
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
 from flask import jsonify
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import identity.service as identity_service_module
 from app_factory import create_app
 from identity.http import require_auth, require_role
 from identity.repository import SQLiteIdentityRepository
@@ -43,7 +45,7 @@ class FakeKnowledge:
         return []
 
 
-def make_app(tmp_path, *, app_env="development"):
+def make_app(tmp_path, *, app_env="development", login_limiter=None):
     settings = replace(
         Settings.from_env(load_file=False).with_paths_resolved(tmp_path),
         app_env=app_env,
@@ -51,7 +53,11 @@ def make_app(tmp_path, *, app_env="development"):
         database_path=tmp_path / "app.sqlite3",
     )
     repository = SQLiteIdentityRepository(settings.database_path)
-    identity = IdentityService(repository, session_hours=settings.auth_session_hours)
+    identity = IdentityService(
+        repository,
+        session_hours=settings.auth_session_hours,
+        login_limiter=login_limiter,
+    )
     app = create_app(settings, FakeService(), FakeConversations(), FakeKnowledge(), identity)
     app.config["TESTING"] = True
     return app, repository, identity
@@ -65,6 +71,36 @@ def create_user(repository, email="admin@example.com", password="correct", roles
 
 def login(client, email="admin@example.com", password="correct"):
     return client.post("/api/auth/login", json={"email": email, "password": password})
+
+
+class FakeClock:
+    def __init__(self, initial=1_000.0):
+        self.value = initial
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+def make_login_limiter(
+    database_path,
+    *,
+    clock=None,
+    principal_attempts=2,
+    source_attempts=20,
+    window_seconds=60,
+    max_buckets=64,
+):
+    return identity_service_module.SQLiteLoginAttemptLimiter(
+        database_path,
+        clock=clock,
+        principal_attempts=principal_attempts,
+        source_attempts=source_attempts,
+        window_seconds=window_seconds,
+        max_buckets=max_buckets,
+    )
 
 
 def test_identity_service_login_stores_opaque_hash_and_logout_revokes(tmp_path):
@@ -96,6 +132,117 @@ def test_identity_service_uses_one_generic_invalid_credentials_error(tmp_path, e
 
     with pytest.raises(AuthenticationError, match="^invalid email or password$"):
         service.login(email, password)
+
+
+@pytest.mark.parametrize("email", ["missing@example.com", "bad", None])
+def test_missing_or_invalid_user_executes_precomputed_dummy_password_verifier(
+    tmp_path, monkeypatch, email
+):
+    repository = SQLiteIdentityRepository(tmp_path / "identity.sqlite3")
+    service = IdentityService(repository, session_hours=12)
+    calls = []
+
+    def recording_verifier(password_hash, password):
+        calls.append((password_hash, password))
+        return False
+
+    monkeypatch.setattr(identity_service_module, "check_password_hash", recording_verifier)
+
+    with pytest.raises(AuthenticationError, match="^invalid email or password$"):
+        service.login(email, "wrong")
+
+    assert calls == [(identity_service_module._DUMMY_PASSWORD_HASH, "wrong")]
+    assert check_password_hash(identity_service_module._DUMMY_PASSWORD_HASH, "wrong") is False
+
+
+def test_limited_principal_stops_expensive_password_verification(tmp_path, monkeypatch):
+    repository = SQLiteIdentityRepository(tmp_path / "identity.sqlite3")
+    limiter = make_login_limiter(
+        repository.database_path,
+        clock=FakeClock(),
+        principal_attempts=2,
+        source_attempts=20,
+    )
+    service = IdentityService(repository, session_hours=12, login_limiter=limiter)
+    verifier_calls = 0
+
+    def rejecting_verifier(_password_hash, _password):
+        nonlocal verifier_calls
+        verifier_calls += 1
+        return False
+
+    monkeypatch.setattr(identity_service_module, "check_password_hash", rejecting_verifier)
+
+    for _ in range(2):
+        with pytest.raises(AuthenticationError):
+            service.login("missing@example.com", "wrong", source="198.51.100.8")
+    with pytest.raises(identity_service_module.AuthenticationRateLimitError) as error:
+        service.login("missing@example.com", "wrong", source="198.51.100.8")
+
+    assert error.value.retry_after == 60
+    assert verifier_calls == 2
+
+
+def test_login_rate_limit_is_atomic_across_independent_sqlite_limiters(tmp_path):
+    database = tmp_path / "identity.sqlite3"
+    first = make_login_limiter(database, principal_attempts=3, source_attempts=100)
+    second = make_login_limiter(database, principal_attempts=3, source_attempts=100)
+
+    def reserve(index):
+        limiter = first if index % 2 else second
+        try:
+            limiter.reserve("admin@example.com", "203.0.113.10")
+        except identity_service_module.AuthenticationRateLimitError:
+            return "limited"
+        return "reserved"
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        results = list(executor.map(reserve, range(12)))
+
+    assert results.count("reserved") == 3
+    assert results.count("limited") == 9
+
+
+def test_login_rate_limit_expires_and_cleans_bounded_storage(tmp_path):
+    clock = FakeClock()
+    limiter = make_login_limiter(
+        tmp_path / "identity.sqlite3",
+        clock=clock,
+        principal_attempts=1,
+        source_attempts=100,
+        window_seconds=10,
+        max_buckets=4,
+    )
+
+    limiter.reserve("first@example.com", "198.51.100.1")
+    with pytest.raises(identity_service_module.AuthenticationRateLimitError) as error:
+        limiter.reserve("first@example.com", "198.51.100.1")
+    assert error.value.retry_after == 10
+
+    for index in range(10):
+        limiter.reserve(f"user-{index}@example.com", f"198.51.100.{index + 2}")
+    assert limiter.tracked_bucket_count <= 4
+
+    clock.advance(11)
+    assert limiter.tracked_bucket_count == 0
+    limiter.reserve("first@example.com", "198.51.100.1")
+
+
+def test_successful_login_resets_the_principal_source_failure_bucket(tmp_path):
+    database = tmp_path / "identity.sqlite3"
+    limiter = make_login_limiter(database, principal_attempts=2, source_attempts=20)
+    repository = SQLiteIdentityRepository(database)
+    create_user(repository)
+    service = IdentityService(repository, session_hours=12, login_limiter=limiter)
+
+    with pytest.raises(AuthenticationError):
+        service.login("admin@example.com", "wrong", source="198.51.100.8")
+    service.login("admin@example.com", "correct", source="198.51.100.8")
+    for _ in range(2):
+        with pytest.raises(AuthenticationError):
+            service.login("admin@example.com", "wrong", source="198.51.100.8")
+    with pytest.raises(identity_service_module.AuthenticationRateLimitError):
+        service.login("admin@example.com", "wrong", source="198.51.100.8")
 
 
 def test_bootstrap_admin_is_idempotent_and_never_overwrites_password(tmp_path):
@@ -215,6 +362,82 @@ def test_invalid_login_is_generic(tmp_path):
     wrong = login(app.test_client(), "admin@example.com", "wrong")
     assert missing.status_code == wrong.status_code == 401
     assert missing.get_json() == wrong.get_json() == {"error": "invalid email or password"}
+
+
+def test_rate_limited_login_is_generic_and_returns_retry_after(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    limiter = make_login_limiter(
+        database,
+        clock=FakeClock(),
+        principal_attempts=1,
+        source_attempts=20,
+        window_seconds=60,
+    )
+    app, repository, _identity = make_app(tmp_path, login_limiter=limiter)
+    create_user(repository)
+    client = app.test_client()
+
+    assert login(client, "missing@example.com", "wrong").status_code == 401
+    missing = login(client, "missing@example.com", "wrong")
+    assert login(client, "admin@example.com", "wrong").status_code == 401
+    known = login(client, "admin@example.com", "wrong")
+
+    assert missing.status_code == known.status_code == 429
+    assert missing.get_json() == known.get_json() == {"error": "too many login attempts"}
+    assert missing.headers["Retry-After"] == known.headers["Retry-After"] == "60"
+
+
+def test_source_limit_uses_remote_addr_and_ignores_untrusted_forwarded_for(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    limiter = make_login_limiter(
+        database,
+        principal_attempts=100,
+        source_attempts=2,
+        window_seconds=60,
+    )
+    app, _repository, _identity = make_app(tmp_path, login_limiter=limiter)
+    client = app.test_client()
+
+    for index in range(2):
+        response = client.post(
+            "/api/auth/login",
+            json={"email": f"missing-{index}@example.com", "password": "wrong"},
+            headers={"X-Forwarded-For": f"203.0.113.{index + 1}"},
+            environ_base={"REMOTE_ADDR": "198.51.100.8"},
+        )
+        assert response.status_code == 401
+
+    limited = client.post(
+        "/api/auth/login",
+        json={"email": "third@example.com", "password": "wrong"},
+        headers={"X-Forwarded-For": "203.0.113.200"},
+        environ_base={"REMOTE_ADDR": "198.51.100.8"},
+    )
+    other_source = client.post(
+        "/api/auth/login",
+        json={"email": "third@example.com", "password": "wrong"},
+        environ_base={"REMOTE_ADDR": "198.51.100.9"},
+    )
+
+    assert limited.status_code == 429
+    assert limited.get_json() == {"error": "too many login attempts"}
+    assert other_source.status_code == 401
+
+
+def test_pair_limit_does_not_lock_another_principal_at_the_same_source(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    limiter = make_login_limiter(
+        database,
+        principal_attempts=1,
+        source_attempts=20,
+    )
+    app, repository, _identity = make_app(tmp_path, login_limiter=limiter)
+    create_user(repository)
+    client = app.test_client()
+
+    assert login(client, "missing@example.com", "wrong").status_code == 401
+    assert login(client, "missing@example.com", "wrong").status_code == 429
+    assert login(client, "admin@example.com", "correct").status_code == 200
 
 
 def test_auth_required_and_me_never_returns_secrets(tmp_path):

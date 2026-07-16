@@ -9,7 +9,13 @@ import secrets
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .models import AuthenticatedUser
+from .rate_limit import AuthenticationRateLimitError, SQLiteLoginAttemptLimiter
 from .repository import IdentityError, SQLiteIdentityRepository, generate_session_token
+
+
+# Generated once at process start so unknown principals pay the same password-verifier
+# cost as known principals without generating a fresh hash for every failed request.
+_DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
 
 
 class AuthenticationError(ValueError):
@@ -17,18 +23,35 @@ class AuthenticationError(ValueError):
 
 
 class IdentityService:
-    def __init__(self, repository: SQLiteIdentityRepository, *, session_hours: int) -> None:
+    def __init__(
+        self,
+        repository: SQLiteIdentityRepository,
+        *,
+        session_hours: int,
+        login_limiter: SQLiteLoginAttemptLimiter | None = None,
+    ) -> None:
         self.repository = repository
         self.session_hours = session_hours
+        self.login_limiter = login_limiter or SQLiteLoginAttemptLimiter(
+            repository.database_path
+        )
 
-    def login(self, email: str, password: str) -> tuple[AuthenticatedUser, str, str]:
+    def login(
+        self, email: str, password: str, *, source: str = "unknown"
+    ) -> tuple[AuthenticatedUser, str, str]:
+        reservation = self.login_limiter.reserve(email, source)
         record = None
         if isinstance(email, str) and isinstance(password, str):
             try:
                 record = self.repository.get_user_by_email(email)
             except IdentityError:
                 pass
-        if record is None or not check_password_hash(record["password_hash"], password):
+        password_hash = (
+            record["password_hash"] if record is not None else _DUMMY_PASSWORD_HASH
+        )
+        supplied_password = password if isinstance(password, str) else ""
+        password_matches = check_password_hash(password_hash, supplied_password)
+        if record is None or not password_matches:
             raise AuthenticationError("invalid email or password")
 
         session_token = generate_session_token()
@@ -42,6 +65,7 @@ class IdentityService:
         user = self.repository.resolve_session(session_token)
         if user is None:  # Defensive: the session was just created.
             raise AuthenticationError("invalid email or password")
+        self.login_limiter.record_success(reservation)
         return user, session_token, csrf_token
 
     def authenticate(self, session_token: str) -> AuthenticatedUser | None:

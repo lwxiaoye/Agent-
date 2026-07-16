@@ -6,7 +6,7 @@ from functools import wraps
 
 from flask import current_app, g, jsonify, request, session
 
-from .service import AuthenticationError, IdentityService
+from .service import AuthenticationError, AuthenticationRateLimitError, IdentityService
 
 
 _COOKIE_NAME = "agent_session"
@@ -103,8 +103,15 @@ def register_identity_http(app, identity_service: IdentityService, *, secure_coo
             return jsonify({"error": "email and password are required"}), 400
         try:
             user, session_token, csrf_token = identity_service.login(
-                payload["email"], payload["password"]
+                payload["email"],
+                payload["password"],
+                source=request.remote_addr or "unknown",
             )
+        except AuthenticationRateLimitError as error:
+            response = jsonify({"error": "too many login attempts"})
+            response.status_code = 429
+            response.headers["Retry-After"] = str(error.retry_after)
+            return response
         except AuthenticationError as error:
             return jsonify({"error": str(error)}), 401
         g.clear_auth_cookie = False
