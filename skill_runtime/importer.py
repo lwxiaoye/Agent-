@@ -26,6 +26,32 @@ class PackageImportError(ValueError):
     """A package could not be imported without violating import policy."""
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Safe YAML loader that refuses ambiguous duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeyLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[object, object]:
+    mapping: dict[object, object] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError as error:
+            raise PackageImportError("SKILL.md mapping keys must be scalar") from error
+        if duplicate:
+            raise PackageImportError("SKILL.md contains a duplicate mapping key")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ImportedSkillPackage:
     """Validated immutable package stored in content-addressed storage."""
@@ -56,6 +82,15 @@ class SkillPackageImporter:
     MAX_FILE_BYTES = 10 * 1024 * 1024
     MAX_TOTAL_BYTES = 50 * 1024 * 1024
     MAX_COMPRESSION_RATIO = 200
+    _UNSAFE_WINDOWS_ATTRIBUTES = (
+        0x0004  # FILE_ATTRIBUTE_SYSTEM
+        | 0x0040  # FILE_ATTRIBUTE_DEVICE
+        | 0x0200  # FILE_ATTRIBUTE_SPARSE_FILE
+        | 0x0400  # FILE_ATTRIBUTE_REPARSE_POINT
+        | 0x1000  # FILE_ATTRIBUTE_OFFLINE
+        | 0x4000  # FILE_ATTRIBUTE_ENCRYPTED
+        | 0x8000  # FILE_ATTRIBUTE_INTEGRITY_STREAM
+    )
     _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
     _WINDOWS_RESERVED = {
         "con",
@@ -117,7 +152,12 @@ class SkillPackageImporter:
             raise PackageImportError("invalid or unreadable ZIP package") from error
         finally:
             if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
+                try:
+                    shutil.rmtree(staging)
+                except OSError as error:
+                    raise PackageImportError(
+                        "could not clean partial Skill package"
+                    ) from error
 
     def _validate_members(self, source: zipfile.ZipFile) -> list[_Member]:
         members: list[_Member] = []
@@ -214,6 +254,11 @@ class SkillPackageImporter:
 
     @staticmethod
     def _validate_kind(info: zipfile.ZipInfo, is_dir: bool) -> None:
+        windows_attributes = info.external_attr & 0xFFFF
+        if windows_attributes & SkillPackageImporter._UNSAFE_WINDOWS_ATTRIBUTES:
+            raise PackageImportError(
+                "unsafe Windows special attributes are not supported"
+            )
         mode = info.external_attr >> 16
         file_type = stat.S_IFMT(mode)
         # ZIP has no portable hardlink entry type. Accepted regular members are
@@ -282,10 +327,15 @@ class SkillPackageImporter:
         manifest_path = staging / "manifest.json"
         try:
             if manifest_path.is_file():
-                payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                payload = json.loads(
+                    manifest_path.read_text(encoding="utf-8"),
+                    object_pairs_hook=self._unique_json_object,
+                )
             else:
                 payload = self._manifest_from_frontmatter(skill_text)
             manifest = SkillManifest.model_validate(payload)
+            if manifest_path.is_file():
+                self._validate_manifest_agreement(skill_text, manifest)
         except PackageImportError:
             raise
         except (
@@ -307,40 +357,42 @@ class SkillPackageImporter:
         return manifest, canonical
 
     @staticmethod
-    def _manifest_from_frontmatter(skill_text: str) -> dict[str, object]:
-        lines = skill_text.splitlines()
-        if not lines or lines[0].strip() != "---":
-            raise PackageImportError(
-                "package requires manifest.json or complete SKILL.md routing metadata"
-            )
-        try:
-            closing = next(
-                index
-                for index, line in enumerate(lines[1:], start=1)
-                if line.strip() == "---"
-            )
-        except StopIteration as error:
-            raise PackageImportError(
-                "SKILL.md frontmatter is not terminated"
-            ) from error
-        raw = yaml.safe_load("\n".join(lines[1:closing]))
-        if not isinstance(raw, Mapping):
-            raise PackageImportError("SKILL.md frontmatter must be an object")
-
-        nested = raw.get("manifest")
-        if nested is not None:
-            if not isinstance(nested, Mapping):
+    def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
                 raise PackageImportError(
-                    "SKILL.md manifest frontmatter must be an object"
+                    "manifest.json contains a duplicate object key"
                 )
-            payload = dict(nested)
-        else:
-            payload = dict(raw)
+            result[key] = value
+        return result
 
-        description = payload.pop("description", None)
-        if "short_description" not in payload and description is not None:
-            payload["short_description"] = description
+    @classmethod
+    def _validate_manifest_agreement(
+        cls, skill_text: str, manifest: SkillManifest
+    ) -> None:
+        metadata = cls._frontmatter_manifest_metadata(skill_text, required=False)
+        if not metadata:
+            return
+        candidate_payload = manifest.model_dump(mode="json", by_alias=True)
+        candidate_payload.update(metadata)
+        try:
+            candidate = SkillManifest.model_validate(candidate_payload)
+        except ValidationError as error:
+            raise PackageImportError(
+                "conflicting Skill routing metadata"
+            ) from error
+        if candidate != manifest:
+            raise PackageImportError("conflicting Skill routing metadata")
+
+    @classmethod
+    def _manifest_from_frontmatter(cls, skill_text: str) -> dict[str, object]:
+        payload = cls._frontmatter_manifest_metadata(skill_text, required=True)
+        assert payload is not None
+        lines = skill_text.splitlines()
+        closing = cls._frontmatter_closing_line(lines)
         body = "\n".join(lines[closing + 1 :]).strip()
+
         if "detailed_description" not in payload and body:
             payload["detailed_description"] = body
 
@@ -368,6 +420,66 @@ class SkillPackageImporter:
         payload.setdefault("negative_examples", [])
         payload.setdefault("resource_limits", {})
         return payload
+
+    @classmethod
+    def _frontmatter_manifest_metadata(
+        cls, skill_text: str, *, required: bool
+    ) -> dict[str, object] | None:
+        lines = skill_text.splitlines()
+        if not lines or lines[0].strip() != "---":
+            if required:
+                raise PackageImportError(
+                    "package requires manifest.json or complete SKILL.md routing metadata"
+                )
+            return None
+        closing = cls._frontmatter_closing_line(lines)
+        raw = yaml.load(
+            "\n".join(lines[1:closing]),
+            Loader=_UniqueKeyLoader,
+        )
+        if not isinstance(raw, Mapping):
+            raise PackageImportError("SKILL.md frontmatter must be an object")
+
+        manifest_keys = {
+            field.alias or name
+            for name, field in SkillManifest.model_fields.items()
+        }
+        manifest_keys.add("description")
+        nested = raw.get("manifest")
+        top_level_metadata = {
+            key: value for key, value in raw.items() if key in manifest_keys
+        }
+        if nested is not None:
+            if not isinstance(nested, Mapping):
+                raise PackageImportError(
+                    "SKILL.md manifest frontmatter must be an object"
+                )
+            if top_level_metadata:
+                raise PackageImportError("ambiguous Skill routing metadata")
+            payload = dict(nested)
+        else:
+            payload = dict(top_level_metadata)
+
+        description = payload.pop("description", None)
+        if description is not None:
+            authored_short = payload.get("short_description")
+            if authored_short is not None and authored_short != description:
+                raise PackageImportError("ambiguous Skill routing metadata")
+            payload.setdefault("short_description", description)
+        return payload
+
+    @staticmethod
+    def _frontmatter_closing_line(lines: list[str]) -> int:
+        try:
+            return next(
+                index
+                for index, line in enumerate(lines[1:], start=1)
+                if line.strip() == "---"
+            )
+        except StopIteration as error:
+            raise PackageImportError(
+                "SKILL.md frontmatter is not terminated"
+            ) from error
 
     def _validate_staged_size(self, staging: Path) -> None:
         files = self._regular_files(staging)

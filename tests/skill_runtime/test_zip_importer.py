@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -186,6 +187,30 @@ def test_zip_rejects_links_and_special_entries(tmp_path, file_type):
         SkillPackageImporter(tmp_path / "packages").import_zip(archive)
 
 
+@pytest.mark.parametrize(
+    "windows_attribute",
+    [
+        0x0004,  # FILE_ATTRIBUTE_SYSTEM
+        0x0040,  # FILE_ATTRIBUTE_DEVICE
+        0x0200,  # FILE_ATTRIBUTE_SPARSE_FILE
+        0x0400,  # FILE_ATTRIBUTE_REPARSE_POINT
+        0x1000,  # FILE_ATTRIBUTE_OFFLINE
+        0x4000,  # FILE_ATTRIBUTE_ENCRYPTED
+        0x8000,  # FILE_ATTRIBUTE_INTEGRITY_STREAM
+    ],
+)
+def test_zip_rejects_unsafe_windows_special_attributes(
+    tmp_path, windows_attribute
+):
+    special = zipfile.ZipInfo("special.txt")
+    special.create_system = 0
+    special.external_attr = windows_attribute
+    archive = build_valid_zip(tmp_path, extra=[(special, b"payload")])
+
+    with pytest.raises(PackageImportError, match="Windows.*attributes"):
+        SkillPackageImporter(tmp_path / "packages").import_zip(archive)
+
+
 def test_zip_requires_one_nonempty_utf8_root_skill_file(tmp_path):
     importer = SkillPackageImporter(tmp_path / "packages")
     archive = build_zip(
@@ -250,6 +275,76 @@ def test_manifest_must_be_a_strict_skill_manifest(tmp_path):
     archive = build_valid_zip(tmp_path, manifest=invalid)
 
     with pytest.raises(PackageImportError, match="Skill contract"):
+        SkillPackageImporter(tmp_path / "packages").import_zip(archive)
+
+
+def test_manifest_rejects_duplicate_json_keys_at_any_depth(tmp_path):
+    payload = json.dumps(valid_manifest(), separators=(",", ":"))
+    payload = payload.replace(
+        '"properties":{"query":{"type":"string"}}',
+        '"properties":{"query":{"type":"string","type":"integer"}}',
+        1,
+    )
+    archive = build_zip(
+        tmp_path / "duplicate-key.zip",
+        [
+            ("SKILL.md", b"# Search\n"),
+            ("manifest.json", payload.encode()),
+            ("search.py", b"def run(arguments): return {}"),
+        ],
+    )
+
+    with pytest.raises(PackageImportError, match="duplicate.*key"):
+        SkillPackageImporter(tmp_path / "packages").import_zip(archive)
+
+
+def test_manifest_and_skill_routing_metadata_must_agree(tmp_path):
+    agreeing_skill = (
+        "---\n"
+        "skill_id: search\n"
+        "when_to_use:\n"
+        "  - The user asks a documented question\n"
+        "---\n"
+        "# Search\n"
+    )
+    agreeing = build_valid_zip(tmp_path, skill_md=agreeing_skill)
+    result = SkillPackageImporter(tmp_path / "agreeing").import_zip(agreeing)
+    assert result.manifest.skill_id == "search"
+
+    conflicting_skill = agreeing_skill.replace(
+        "The user asks a documented question", "The user asks for private data"
+    )
+    conflicting = build_valid_zip(tmp_path, skill_md=conflicting_skill)
+    with pytest.raises(PackageImportError, match="conflicting.*metadata"):
+        SkillPackageImporter(tmp_path / "conflicting").import_zip(conflicting)
+
+
+def test_skill_frontmatter_rejects_ambiguous_manifest_sources(tmp_path):
+    skill_text = (
+        "---\n"
+        "skill_id: other\n"
+        "manifest:\n"
+        "  skill_id: search\n"
+        "---\n"
+        "# Search\n"
+    )
+    archive = build_valid_zip(tmp_path, skill_md=skill_text)
+
+    with pytest.raises(PackageImportError, match="ambiguous.*metadata"):
+        SkillPackageImporter(tmp_path / "packages").import_zip(archive)
+
+
+def test_skill_frontmatter_rejects_duplicate_routing_keys(tmp_path):
+    skill_text = (
+        "---\n"
+        "skill_id: search\n"
+        "skill_id: other\n"
+        "---\n"
+        "# Search\n"
+    )
+    archive = build_valid_zip(tmp_path, skill_md=skill_text)
+
+    with pytest.raises(PackageImportError, match="duplicate.*key"):
         SkillPackageImporter(tmp_path / "packages").import_zip(archive)
 
 
@@ -328,6 +423,39 @@ def test_invalid_or_truncated_zip_is_rejected_without_partial_package(tmp_path):
         SkillPackageImporter(package_root).import_zip(truncated)
 
     assert not list(package_root.iterdir())
+
+
+def test_import_failure_removes_partial_staging_directory(tmp_path):
+    invalid = valid_manifest()
+    invalid.pop("when_to_use")
+    archive = build_valid_zip(tmp_path, manifest=invalid)
+    package_root = tmp_path / "packages"
+
+    with pytest.raises(PackageImportError, match="Skill contract"):
+        SkillPackageImporter(package_root).import_zip(archive)
+
+    assert not list(package_root.glob(".import-*"))
+
+
+def test_import_surfaces_sanitized_error_when_partial_cleanup_fails(
+    monkeypatch, tmp_path
+):
+    invalid = valid_manifest()
+    invalid.pop("when_to_use")
+    archive = build_valid_zip(tmp_path, manifest=invalid)
+    package_root = tmp_path / "packages"
+
+    def fail_cleanup(path, **_kwargs):
+        raise OSError("sensitive operating-system cleanup detail")
+
+    monkeypatch.setattr(shutil, "rmtree", fail_cleanup)
+
+    with pytest.raises(
+        PackageImportError, match="could not clean partial Skill package"
+    ) as failure:
+        SkillPackageImporter(package_root).import_zip(archive)
+
+    assert "sensitive operating-system cleanup detail" not in str(failure.value)
 
 
 def test_zip_with_unsupported_compression_is_rejected_as_invalid(tmp_path):
