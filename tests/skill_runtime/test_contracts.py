@@ -189,6 +189,34 @@ def test_execution_result_rejects_extra_fields() -> None:
         )
 
 
+def test_execution_result_rejects_explicit_null_error_code_on_success() -> None:
+    with pytest.raises(ValidationError):
+        ExecutionResult(
+            execution_id="exec-123",
+            status="success",
+            data={"name": "Ada"},
+            error_code=None,
+            public_message="Customer found.",
+            duration_ms=10,
+            cpu_time_ms=3,
+            peak_memory_bytes=4096,
+        )
+
+
+def test_success_result_dump_omits_error_code() -> None:
+    result = ExecutionResult(
+        execution_id="exec-123",
+        status="success",
+        data={"name": "Ada"},
+        public_message="Customer found.",
+        duration_ms=10,
+        cpu_time_ms=3,
+        peak_memory_bytes=4096,
+    )
+
+    assert "error_code" not in result.model_dump()
+
+
 def test_execution_result_error_code_matches_status() -> None:
     success = {
         "execution_id": "exec-123",

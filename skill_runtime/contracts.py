@@ -268,7 +268,7 @@ class ExecutionResult(StrictModel):
     execution_id: OpaqueId
     status: ExecutionStatus
     data: JsonValue | None = None
-    error_code: ErrorCode | None = None
+    error_code: ErrorCode | None = Field(default=None, exclude_if=lambda value: value is None)
     public_message: PublicText
     duration_ms: int = Field(ge=0)
     cpu_time_ms: int = Field(ge=0)
@@ -276,7 +276,7 @@ class ExecutionResult(StrictModel):
 
     @model_validator(mode="after")
     def validate_error_code(self) -> ExecutionResult:
-        if self.status is ExecutionStatus.SUCCESS and self.error_code is not None:
+        if self.status is ExecutionStatus.SUCCESS and "error_code" in self.model_fields_set:
             raise ValueError("error_code must be absent for successful execution")
         if self.status is ExecutionStatus.FAILURE and self.error_code is None:
             raise ValueError("error_code is required for failed execution")
