@@ -292,6 +292,250 @@ def test_initialization_rejects_separate_foreign_keys_in_place_of_composite_key(
         SQLiteSkillRepository(database)
 
 
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "CREATE INDEX uq_skill_enabled ON skill_versions(skill_id) WHERE state = 'ENABLED'",
+        (
+            "CREATE UNIQUE INDEX uq_skill_enabled ON skill_versions(version) "
+            "WHERE state = 'ENABLED'"
+        ),
+        (
+            "CREATE UNIQUE INDEX uq_skill_enabled ON skill_versions(skill_id) "
+            "WHERE state IN ('ENABLED')"
+        ),
+    ],
+)
+def test_initialization_rejects_incompatible_enabled_unique_index(tmp_path, replacement):
+    database = tmp_path / "app.sqlite3"
+    SQLiteSkillRepository(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP INDEX uq_skill_enabled")
+        connection.execute(replacement)
+
+    with pytest.raises(SkillStateError, match="enabled uniqueness"):
+        SQLiteSkillRepository(database)
+
+
+def test_initialization_rejects_lifecycle_check_with_extra_state(tmp_path):
+    source_database = tmp_path / "source.sqlite3"
+    SQLiteSkillRepository(source_database)
+    with sqlite3.connect(source_database) as connection:
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='skill_versions'"
+        ).fetchone()[0]
+    incompatible = definition.replace(
+        "'DISABLED', 'REJECTED'", "'DISABLED', 'REJECTED', 'BROKEN'"
+    )
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(incompatible)
+
+    with pytest.raises(SkillStateError, match="skill_versions"):
+        SQLiteSkillRepository(database)
+
+
+def test_initialization_ignores_lifecycle_check_spoofed_in_sql_comment(tmp_path):
+    source_database = tmp_path / "source.sqlite3"
+    SQLiteSkillRepository(source_database)
+    with sqlite3.connect(source_database) as connection:
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='skill_versions'"
+        ).fetchone()[0]
+    expected_check = """CHECK (state IN (
+                    'STAGED', 'PENDING_APPROVAL', 'APPROVED', 'ENABLED',
+                    'DISABLED', 'REJECTED'
+                ))"""
+    incompatible = definition.replace(
+        expected_check,
+        "CHECK (state <> '') /* " + expected_check + " */",
+    )
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(incompatible)
+
+    with pytest.raises(SkillStateError, match="lifecycle"):
+        SQLiteSkillRepository(database)
+
+
+@pytest.mark.parametrize(
+    ("trigger_name", "table_name"),
+    [
+        ("skill_approvals_no_update", "skill_approvals"),
+        ("skill_approvals_no_delete", "skill_approvals"),
+        ("skill_approvals_no_replace", "skill_approvals"),
+        ("skill_invocations_no_update", "skill_invocations"),
+        ("skill_invocations_no_delete", "skill_invocations"),
+        ("skill_invocations_no_replace", "skill_invocations"),
+        ("skill_events_no_update", "skill_execution_events"),
+        ("skill_events_no_delete", "skill_execution_events"),
+        ("skill_events_no_replace", "skill_execution_events"),
+        ("skill_versions_immutable_insert", "skill_versions"),
+        ("skill_versions_immutable_update", "skill_versions"),
+        ("skill_versions_no_delete", "skill_versions"),
+        ("skill_permissions_valid_insert", "skill_permissions"),
+        ("skill_permissions_no_update", "skill_permissions"),
+        ("skill_permissions_no_delete", "skill_permissions"),
+    ],
+)
+def test_initialization_rejects_same_name_noop_trigger(
+    tmp_path, trigger_name, table_name
+):
+    database = tmp_path / "app.sqlite3"
+    SQLiteSkillRepository(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
+        connection.execute(
+            f"""
+            CREATE TRIGGER {trigger_name}
+            BEFORE DELETE ON {table_name} BEGIN SELECT 1; END
+            """
+        )
+
+    with pytest.raises(SkillStateError, match=trigger_name):
+        SQLiteSkillRepository(database)
+
+
+def test_sqlite_rejects_direct_version_content_and_identity_tampering(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        for statement in (
+            "UPDATE skill_versions SET manifest_json = '{}'",
+            "UPDATE skill_versions SET content_digest = 'b' || substr(content_digest, 2)",
+            "UPDATE skill_versions SET package_digest = 'b' || substr(package_digest, 2)",
+            "UPDATE skill_versions SET source_json = '{}'",
+            "UPDATE skill_versions SET skill_id = 'changed'",
+            "UPDATE skill_versions SET version = '2.0.0'",
+            "UPDATE skill_versions SET staged_at = 'changed'",
+            "DELETE FROM skill_versions",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                connection.execute(statement)
+
+    assert repo.get_version("search", "1.0.0").manifest == manifest()
+
+
+def test_sqlite_rejects_direct_permission_mutation_after_staging(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            connection.execute(
+                """
+                INSERT INTO skill_permissions(skill_id, version, permission)
+                VALUES ('search', '1.0.0', 'tool:unexpected')
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            connection.execute(
+                "UPDATE skill_permissions SET permission = 'tool:changed'"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            connection.execute("DELETE FROM skill_permissions")
+
+    assert repo.get_version("search", "1.0.0").manifest.permissions == (
+        "network:none",
+        "filesystem:temp",
+    )
+
+
+def test_sqlite_keeps_approval_snapshot_append_only(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+    approve(repo)
+
+    with sqlite3.connect(database) as connection:
+        for statement in (
+            "UPDATE skill_approvals SET actor_user_id = 'other'",
+            "DELETE FROM skill_approvals",
+            """
+            INSERT OR REPLACE INTO skill_approvals(
+                approval_id, skill_id, version, actor_user_id, approved_at,
+                content_digest, package_digest, permissions_json
+            ) SELECT approval_id, skill_id, version, 'other', approved_at,
+                     content_digest, package_digest, permissions_json
+              FROM skill_approvals
+            """,
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                connection.execute(statement)
+
+
+def test_sqlite_rejects_replace_of_immutable_version(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT * FROM skill_versions WHERE skill_id='search' AND version='1.0.0'"
+        ).fetchone()
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO skill_versions(
+                    skill_id, version, state, manifest_json, content_digest,
+                    package_digest, source_json, staged_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    "b" * 64,
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                ),
+            )
+
+    assert repo.get_version("search", "1.0.0").manifest == manifest()
+
+
+def test_sqlite_rejects_replace_of_append_only_invocation_and_event(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+    repo.append_invocation(
+        "invoke-1", "search", "1.0.0", "user-1", {"query": "refunds"}
+    )
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO skill_invocations(
+                    invocation_id, skill_id, version, user_id, request_json, created_at
+                    ) VALUES ('invoke-1', 'search', '1.0.0', 'other', '{}', 'changed')
+                    """
+                )
+
+    repo.append_execution_event(
+        "event-1", "invoke-1", "STARTED", {"worker": "sandbox-1"}
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO skill_execution_events(
+                    event_id, invocation_id, event_type, payload_json, created_at
+                ) VALUES ('event-1', 'invoke-1', 'FINISHED', '{}', 'changed')
+                """
+            )
+
+
 def test_concurrent_stage_is_idempotent_and_concurrent_enable_has_one_winner(tmp_path):
     database = tmp_path / "app.sqlite3"
 

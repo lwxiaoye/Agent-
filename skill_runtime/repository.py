@@ -151,6 +151,125 @@ class SQLiteSkillRepository:
             }
         ),
     }
+    _TRIGGER_DEFINITIONS = {
+        "skill_approvals_no_update": """
+            CREATE TRIGGER skill_approvals_no_update
+            BEFORE UPDATE ON skill_approvals BEGIN
+                SELECT RAISE(ABORT, 'skill approvals are append-only');
+            END
+        """,
+        "skill_approvals_no_delete": """
+            CREATE TRIGGER skill_approvals_no_delete
+            BEFORE DELETE ON skill_approvals BEGIN
+                SELECT RAISE(ABORT, 'skill approvals are append-only');
+            END
+        """,
+        "skill_approvals_no_replace": """
+            CREATE TRIGGER skill_approvals_no_replace
+            BEFORE INSERT ON skill_approvals
+            WHEN EXISTS (
+                SELECT 1 FROM skill_approvals
+                WHERE approval_id = NEW.approval_id
+                   OR (skill_id = NEW.skill_id AND version = NEW.version)
+            ) BEGIN
+                SELECT RAISE(ABORT, 'skill approvals are append-only');
+            END
+        """,
+        "skill_invocations_no_update": """
+            CREATE TRIGGER skill_invocations_no_update
+            BEFORE UPDATE ON skill_invocations BEGIN
+                SELECT RAISE(ABORT, 'skill invocations are append-only');
+            END
+        """,
+        "skill_invocations_no_delete": """
+            CREATE TRIGGER skill_invocations_no_delete
+            BEFORE DELETE ON skill_invocations BEGIN
+                SELECT RAISE(ABORT, 'skill invocations are append-only');
+            END
+        """,
+        "skill_invocations_no_replace": """
+            CREATE TRIGGER skill_invocations_no_replace
+            BEFORE INSERT ON skill_invocations
+            WHEN EXISTS (
+                SELECT 1 FROM skill_invocations
+                WHERE invocation_id = NEW.invocation_id
+            ) BEGIN
+                SELECT RAISE(ABORT, 'skill invocations are append-only');
+            END
+        """,
+        "skill_events_no_update": """
+            CREATE TRIGGER skill_events_no_update
+            BEFORE UPDATE ON skill_execution_events BEGIN
+                SELECT RAISE(ABORT, 'skill execution events are append-only');
+            END
+        """,
+        "skill_events_no_delete": """
+            CREATE TRIGGER skill_events_no_delete
+            BEFORE DELETE ON skill_execution_events BEGIN
+                SELECT RAISE(ABORT, 'skill execution events are append-only');
+            END
+        """,
+        "skill_events_no_replace": """
+            CREATE TRIGGER skill_events_no_replace
+            BEFORE INSERT ON skill_execution_events
+            WHEN EXISTS (
+                SELECT 1 FROM skill_execution_events
+                WHERE event_id = NEW.event_id
+            ) BEGIN
+                SELECT RAISE(ABORT, 'skill execution events are append-only');
+            END
+        """,
+        "skill_versions_immutable_insert": """
+            CREATE TRIGGER skill_versions_immutable_insert
+            BEFORE INSERT ON skill_versions
+            WHEN EXISTS (
+                SELECT 1 FROM skill_versions
+                WHERE skill_id = NEW.skill_id AND version = NEW.version
+            ) BEGIN
+                SELECT RAISE(ABORT, 'skill version content is immutable');
+            END
+        """,
+        "skill_versions_immutable_update": """
+            CREATE TRIGGER skill_versions_immutable_update
+            BEFORE UPDATE OF skill_id, version, manifest_json, content_digest,
+                package_digest, source_json, staged_at
+            ON skill_versions BEGIN
+                SELECT RAISE(ABORT, 'skill version content is immutable');
+            END
+        """,
+        "skill_versions_no_delete": """
+            CREATE TRIGGER skill_versions_no_delete
+            BEFORE DELETE ON skill_versions BEGIN
+                SELECT RAISE(ABORT, 'skill version content is immutable');
+            END
+        """,
+        "skill_permissions_valid_insert": """
+            CREATE TRIGGER skill_permissions_valid_insert
+            BEFORE INSERT ON skill_permissions
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM skill_versions AS version_record,
+                     json_each(version_record.manifest_json, '$.permissions') AS allowed
+                WHERE version_record.skill_id = NEW.skill_id
+                  AND version_record.version = NEW.version
+                  AND allowed.value = NEW.permission
+            ) BEGIN
+                SELECT RAISE(ABORT, 'skill permissions are immutable');
+            END
+        """,
+        "skill_permissions_no_update": """
+            CREATE TRIGGER skill_permissions_no_update
+            BEFORE UPDATE ON skill_permissions BEGIN
+                SELECT RAISE(ABORT, 'skill permissions are immutable');
+            END
+        """,
+        "skill_permissions_no_delete": """
+            CREATE TRIGGER skill_permissions_no_delete
+            BEFORE DELETE ON skill_permissions BEGIN
+                SELECT RAISE(ABORT, 'skill permissions are immutable');
+            END
+        """,
+    }
 
     def __init__(self, database_path: Path | str) -> None:
         self.database_path = Path(database_path)
@@ -209,8 +328,8 @@ class SQLiteSkillRepository:
             if versions != {self._SCHEMA_VERSION}:
                 raise SkillStateError("Skill schema version is incompatible")
 
-    @staticmethod
-    def _create_schema(connection: sqlite3.Connection) -> None:
+    @classmethod
+    def _create_schema(cls, connection: sqlite3.Connection) -> None:
         statements = (
             """
             CREATE TABLE IF NOT EXISTS skills (
@@ -292,33 +411,15 @@ class SQLiteSkillRepository:
             CREATE UNIQUE INDEX IF NOT EXISTS uq_skill_enabled
             ON skill_versions(skill_id) WHERE state = 'ENABLED'
             """,
-            """
-            CREATE TRIGGER IF NOT EXISTS skill_invocations_no_update
-            BEFORE UPDATE ON skill_invocations BEGIN
-                SELECT RAISE(ABORT, 'skill invocations are append-only');
-            END
-            """,
-            """
-            CREATE TRIGGER IF NOT EXISTS skill_invocations_no_delete
-            BEFORE DELETE ON skill_invocations BEGIN
-                SELECT RAISE(ABORT, 'skill invocations are append-only');
-            END
-            """,
-            """
-            CREATE TRIGGER IF NOT EXISTS skill_events_no_update
-            BEFORE UPDATE ON skill_execution_events BEGIN
-                SELECT RAISE(ABORT, 'skill execution events are append-only');
-            END
-            """,
-            """
-            CREATE TRIGGER IF NOT EXISTS skill_events_no_delete
-            BEFORE DELETE ON skill_execution_events BEGIN
-                SELECT RAISE(ABORT, 'skill execution events are append-only');
-            END
-            """,
         )
         for statement in statements:
             connection.execute(statement)
+        for definition in cls._TRIGGER_DEFINITIONS.values():
+            connection.execute(
+                definition.replace(
+                    "CREATE TRIGGER", "CREATE TRIGGER IF NOT EXISTS", 1
+                )
+            )
 
     def _validate_owned_schema(
         self, connection: sqlite3.Connection, *, existing_only: bool
@@ -352,15 +453,9 @@ class SQLiteSkillRepository:
                     )
             self._validate_foreign_keys(connection, table_name)
             self._validate_constraints(connection, table_name)
+        self._validate_triggers(connection, existing_only=existing_only)
         if not existing_only:
-            index = connection.execute(
-                """
-                SELECT sql FROM sqlite_master
-                WHERE type = 'index' AND name = 'uq_skill_enabled'
-                """
-            ).fetchone()
-            if index is None or "WHERE state = 'ENABLED'" not in str(index["sql"]):
-                raise SkillStateError("Skill table skill_versions lacks enabled uniqueness")
+            self._validate_enabled_index(connection)
 
     def _validate_foreign_keys(
         self, connection: sqlite3.Connection, table_name: str
@@ -385,19 +480,102 @@ class SQLiteSkillRepository:
         if actual != expected:
             raise SkillStateError(f"Skill table {table_name} has incompatible foreign keys")
 
-    @staticmethod
-    def _validate_constraints(connection: sqlite3.Connection, table_name: str) -> None:
+    @classmethod
+    def _validate_constraints(cls, connection: sqlite3.Connection, table_name: str) -> None:
         sql_row = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
             (table_name,),
         ).fetchone()
-        sql = " ".join(str(sql_row["sql"]).upper().split())
+        sql_without_comments = re.sub(
+            r"/\*.*?\*/|--[^\r\n]*", " ", str(sql_row["sql"]), flags=re.DOTALL
+        )
+        sql = " ".join(sql_without_comments.upper().split())
         required_fragments = {
-            "skill_versions": ("CHECK (STATE IN", "CHECK (LENGTH(CONTENT_DIGEST) = 64)", "CHECK (LENGTH(PACKAGE_DIGEST) = 64)"),
-            "skill_approvals": ("UNIQUE (SKILL_ID, VERSION)", "CHECK (LENGTH(CONTENT_DIGEST) = 64)", "CHECK (LENGTH(PACKAGE_DIGEST) = 64)"),
+            "skill_versions": (
+                "CHECK (LENGTH(CONTENT_DIGEST) = 64)",
+                "CHECK (LENGTH(PACKAGE_DIGEST) = 64)",
+            ),
+            "skill_approvals": (
+                "UNIQUE (SKILL_ID, VERSION)",
+                "CHECK (LENGTH(CONTENT_DIGEST) = 64)",
+                "CHECK (LENGTH(PACKAGE_DIGEST) = 64)",
+            ),
         }
         if any(fragment not in sql for fragment in required_fragments.get(table_name, ())):
             raise SkillStateError(f"Skill table {table_name} has incompatible constraints")
+        if table_name == "skill_versions":
+            matches = re.findall(
+                r"CHECK\s*\(\s*STATE\s+IN\s*\(\s*((?:'[A-Z_]+'\s*,\s*)*'[A-Z_]+'\s*)\)\s*\)",
+                sql,
+            )
+            states = (
+                re.findall(r"'([A-Z_]+)'", matches[0])
+                if len(matches) == 1
+                else []
+            )
+            if len(states) != len(cls._STATES) or frozenset(states) != cls._STATES:
+                raise SkillStateError(
+                    "Skill table skill_versions has incompatible lifecycle constraints"
+                )
+
+    @classmethod
+    def _validate_enabled_index(cls, connection: sqlite3.Connection) -> None:
+        index_rows = {
+            row["name"]: row
+            for row in connection.execute("PRAGMA index_list(skill_versions)").fetchall()
+        }
+        index = index_rows.get("uq_skill_enabled")
+        columns = (
+            [
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA index_info(uq_skill_enabled)"
+                ).fetchall()
+            ]
+            if index is not None
+            else []
+        )
+        sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_skill_enabled'"
+        ).fetchone()
+        expected_sql = cls._normalize_sql(
+            """
+            CREATE UNIQUE INDEX uq_skill_enabled
+            ON skill_versions(skill_id) WHERE state = 'ENABLED'
+            """
+        )
+        if (
+            index is None
+            or not bool(index["unique"])
+            or not bool(index["partial"])
+            or columns != ["skill_id"]
+            or sql_row is None
+            or cls._normalize_sql(sql_row["sql"]) != expected_sql
+        ):
+            raise SkillStateError("Skill table skill_versions lacks enabled uniqueness")
+
+    @classmethod
+    def _validate_triggers(
+        cls, connection: sqlite3.Connection, *, existing_only: bool
+    ) -> None:
+        actual = {
+            row["name"]: row["sql"]
+            for row in connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        for name, definition in cls._TRIGGER_DEFINITIONS.items():
+            sql = actual.get(name)
+            if sql is None:
+                if existing_only:
+                    continue
+                raise SkillStateError(f"Skill trigger {name} is missing")
+            if cls._normalize_sql(sql) != cls._normalize_sql(definition):
+                raise SkillStateError(f"Skill trigger {name} is incompatible")
+
+    @staticmethod
+    def _normalize_sql(value: str) -> str:
+        return " ".join(value.strip().rstrip(";").upper().split())
 
     def stage_version(
         self, manifest: SkillManifest, package_digest: str, source: dict[str, Any]
@@ -617,7 +795,11 @@ class SQLiteSkillRepository:
                     (invocation_id, skill_id, version, user_id, request_json, now),
                 )
         except sqlite3.IntegrityError as exc:
-            if "skill_invocations.invocation_id" in str(exc):
+            message = str(exc)
+            if (
+                "skill_invocations.invocation_id" in message
+                or "skill invocations are append-only" in message
+            ):
                 raise SkillStateError(f"invocation {invocation_id} already exists") from exc
             raise SkillStateError("could not append Skill invocation") from exc
         return SkillInvocationRecord(
@@ -652,7 +834,11 @@ class SQLiteSkillRepository:
                     (event_id, invocation_id, event_type, payload_json, now),
                 )
         except sqlite3.IntegrityError as exc:
-            if "skill_execution_events.event_id" in str(exc):
+            message = str(exc)
+            if (
+                "skill_execution_events.event_id" in message
+                or "skill execution events are append-only" in message
+            ):
                 raise SkillStateError(f"execution event {event_id} already exists") from exc
             raise SkillStateError("could not append Skill execution event") from exc
         return SkillExecutionEventRecord(
