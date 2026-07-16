@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import warnings
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -436,6 +437,38 @@ def test_json_payload_dumps_use_only_public_contract_aliases() -> None:
     assert "data" in result.model_dump()
     for contract in (manifest, route, envelope, result):
         assert not any(key.endswith("_json") for key in contract.model_dump())
+
+
+@pytest.mark.parametrize("mode", ["validation", "serialization"])
+def test_generated_contract_schemas_publish_public_json_shapes(mode: str) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        manifest_schema = SkillManifest.model_json_schema(mode=mode)
+        route_schema = RouteDecision.model_json_schema(mode=mode)
+        envelope_schema = ExecutionEnvelope.model_json_schema(mode=mode)
+        result_schema = ExecutionResult.model_json_schema(mode=mode)
+
+    for schema in (manifest_schema, route_schema, envelope_schema, result_schema):
+        Draft202012Validator.check_schema(schema)
+        assert not any(name.endswith("_json") for name in schema["properties"])
+
+    assert manifest_schema["properties"]["input_schema"]["type"] == "object"
+    assert manifest_schema["properties"]["output_schema"]["type"] == "object"
+    assert route_schema["properties"]["arguments"]["type"] == "object"
+    assert envelope_schema["properties"]["arguments"]["type"] == "object"
+
+    result_validator = Draft202012Validator(result_schema)
+    nested_data = {
+        "execution_id": "exec-123",
+        "status": "success",
+        "data": {"items": [1, "two", True, None]},
+        "public_message": "Completed.",
+        "duration_ms": 10,
+        "cpu_time_ms": 3,
+        "peak_memory_bytes": 4096,
+    }
+    result_validator.validate(nested_data)
+    result_validator.validate({**nested_data, "data": None})
 
 
 def test_canonical_json_is_order_independent() -> None:

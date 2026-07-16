@@ -207,7 +207,12 @@ class SkillManifest(StrictModel):
         default_factory=tuple, max_length=100
     )
 
-    @field_validator("input_schema_json", "output_schema_json", mode="before")
+    @field_validator(
+        "input_schema_json",
+        "output_schema_json",
+        mode="before",
+        json_schema_input_type=dict[str, JsonValue],
+    )
     @classmethod
     def validate_strict_object_schema(cls, value: object) -> str:
         canonical = _canonical_json(value)
@@ -218,7 +223,11 @@ class SkillManifest(StrictModel):
             raise ValueError("Skill schemas must set additionalProperties to false")
         return canonical
 
-    @field_serializer("input_schema_json", "output_schema_json")
+    @field_serializer(
+        "input_schema_json",
+        "output_schema_json",
+        return_type=dict[str, JsonValue],
+    )
     def serialize_schemas(self, value: str) -> object:
         return _parse_json(value)
 
@@ -280,14 +289,18 @@ class RouteDecision(StrictModel):
         alias="arguments", serialization_alias="arguments", repr=False
     )
 
-    @field_validator("arguments_json", mode="before")
+    @field_validator(
+        "arguments_json",
+        mode="before",
+        json_schema_input_type=dict[str, JsonValue],
+    )
     @classmethod
     def canonicalize_arguments(cls, value: object) -> str:
         if not isinstance(value, Mapping):
             raise ValueError("arguments must be a JSON object")
         return _canonical_json(value)
 
-    @field_serializer("arguments_json")
+    @field_serializer("arguments_json", return_type=dict[str, JsonValue])
     def serialize_arguments(self, value: str) -> object:
         return _parse_json(value)
 
@@ -315,14 +328,18 @@ class ExecutionEnvelope(StrictModel):
     issued_at: datetime
     expires_at: datetime
 
-    @field_validator("arguments_json", mode="before")
+    @field_validator(
+        "arguments_json",
+        mode="before",
+        json_schema_input_type=dict[str, JsonValue],
+    )
     @classmethod
     def canonicalize_arguments(cls, value: object) -> str:
         if not isinstance(value, Mapping):
             raise ValueError("arguments must be a JSON object")
         return _canonical_json(value)
 
-    @field_serializer("arguments_json")
+    @field_serializer("arguments_json", return_type=dict[str, JsonValue])
     def serialize_arguments(self, value: str) -> object:
         return _parse_json(value)
 
@@ -383,14 +400,18 @@ class ExecutionResult(StrictModel):
     cpu_time_ms: int = Field(ge=0)
     peak_memory_bytes: int = Field(ge=0)
 
-    @field_validator("data_json", mode="before")
+    @field_validator(
+        "data_json",
+        mode="before",
+        json_schema_input_type=JsonValue | None,
+    )
     @classmethod
     def canonicalize_data(cls, value: object) -> str | None:
         if value is None:
             return None
         return _canonical_json(value)
 
-    @field_serializer("data_json")
+    @field_serializer("data_json", return_type=JsonValue | None)
     def serialize_data(self, value: str | None) -> object:
         return None if value is None else _parse_json(value)
 
