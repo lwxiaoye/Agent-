@@ -113,6 +113,25 @@ def test_bootstrap_admin_is_idempotent_and_never_overwrites_password(tmp_path):
     assert service.bootstrap_admin("other@example.com", "") is None
 
 
+def test_bootstrap_admin_elevates_existing_user_without_overwriting_password(tmp_path):
+    repository = SQLiteIdentityRepository(tmp_path / "identity.sqlite3")
+    original = create_user(
+        repository,
+        email="admin@example.com",
+        password="original-password",
+        roles={"user"},
+    )
+    service = IdentityService(repository, session_hours=12)
+
+    bootstrapped = service.bootstrap_admin("admin@example.com", "replacement-password")
+
+    assert bootstrapped.user_id == original.user_id
+    assert bootstrapped.roles == frozenset({"admin", "user"})
+    record = repository.get_user_by_email("admin@example.com")
+    assert check_password_hash(record["password_hash"], "original-password")
+    assert not check_password_hash(record["password_hash"], "replacement-password")
+
+
 def test_login_sets_cookie_contract_and_does_not_return_raw_session(tmp_path):
     app, repository, _identity = make_app(tmp_path)
     create_user(repository)
@@ -131,6 +150,40 @@ def test_login_sets_cookie_contract_and_does_not_return_raw_session(tmp_path):
     assert payload["csrf_token"]
     assert "session_token" not in payload
     assert payload["csrf_token"] not in cookie
+
+
+def test_login_replaces_stale_auth_cookie_without_after_request_deleting_it(tmp_path):
+    app, repository, _identity = make_app(tmp_path)
+    create_user(repository)
+    client = app.test_client()
+    client.set_cookie("agent_session", "invalid-session-cookie")
+
+    response = login(client)
+
+    assert response.status_code == 200
+    assert client.get("/api/auth/me").status_code == 200
+
+
+def test_login_persists_only_csrf_hash_with_server_side_auth_session(tmp_path):
+    app, repository, _identity = make_app(tmp_path)
+    create_user(repository)
+    client = app.test_client()
+
+    response = login(client)
+
+    csrf_token = response.get_json()["csrf_token"]
+    session_token = client.get_cookie("agent_session").value
+    with sqlite3.connect(repository.database_path) as connection:
+        row = connection.execute(
+            "SELECT token_hash, csrf_hash FROM auth_sessions"
+        ).fetchone()
+    assert row == (
+        hashlib.sha256(session_token.encode()).hexdigest(),
+        hashlib.sha256(csrf_token.encode()).hexdigest(),
+    )
+    assert csrf_token not in repository.database_path.read_bytes().decode("latin1")
+    with client.session_transaction() as flask_session:
+        assert "_agent_csrf_hash" not in flask_session
 
 
 def test_production_login_cookie_is_secure(tmp_path):

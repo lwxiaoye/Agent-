@@ -226,7 +226,49 @@ def test_initialization_records_identity_schema_version(tmp_path):
         versions = connection.execute(
             "SELECT version FROM identity_schema_migrations ORDER BY version"
         ).fetchall()
-    assert versions == [(1,)]
+    assert versions == [(1,), (2,)]
+
+
+def test_initialization_migrates_v1_auth_sessions_without_plaintext_csrf(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repository = SQLiteIdentityRepository(database)
+    user = repository.create_user("owner@example.com", "password-hash", {"user"})
+    raw_token = generate_session_token()
+    repository.create_session(user.user_id, raw_token, 12)
+    with sqlite3.connect(database) as connection:
+        connection.execute("ALTER TABLE auth_sessions RENAME TO auth_sessions_v1")
+        connection.execute(
+            """
+            CREATE TABLE auth_sessions (
+                token_hash TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO auth_sessions(token_hash, user_id, created_at, expires_at, revoked_at)
+            SELECT token_hash, user_id, created_at, expires_at, revoked_at
+            FROM auth_sessions_v1
+            """
+        )
+        connection.execute("DROP TABLE auth_sessions_v1")
+        connection.execute(
+            "DELETE FROM identity_schema_migrations WHERE version = 2"
+        )
+
+    migrated = SQLiteIdentityRepository(database)
+
+    assert migrated.resolve_session(raw_token) == user
+    assert migrated.get_session_csrf_hash(raw_token) is None
+    with sqlite3.connect(database) as connection:
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(auth_sessions)")
+        }
+    assert "csrf_hash" in columns
 
 
 def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):

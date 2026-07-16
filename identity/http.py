@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 from functools import wraps
 
 from flask import current_app, g, jsonify, request, session
@@ -12,7 +10,6 @@ from .service import AuthenticationError, IdentityService
 
 
 _COOKIE_NAME = "agent_session"
-_CSRF_SESSION_KEY = "_agent_csrf_hash"
 
 
 def _identity_service() -> IdentityService:
@@ -73,9 +70,8 @@ def require_csrf(view):
     def wrapped(*args, **kwargs):
         if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
             supplied = request.headers.get("X-CSRF-Token", "")
-            expected_hash = session.get(_CSRF_SESSION_KEY, "")
-            supplied_hash = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
-            if not expected_hash or not hmac.compare_digest(expected_hash, supplied_hash):
+            session_token = getattr(g, "auth_session_token", "")
+            if not _identity_service().verify_csrf(session_token, supplied):
                 return jsonify({"error": "csrf token is invalid"}), 403
         return view(*args, **kwargs)
 
@@ -111,8 +107,8 @@ def register_identity_http(app, identity_service: IdentityService, *, secure_coo
             )
         except AuthenticationError as error:
             return jsonify({"error": str(error)}), 401
+        g.clear_auth_cookie = False
         session.clear()
-        session[_CSRF_SESSION_KEY] = hashlib.sha256(csrf_token.encode("utf-8")).hexdigest()
         response = jsonify({**_user_payload(user), "csrf_token": csrf_token})
         response.set_cookie(
             _COOKIE_NAME,

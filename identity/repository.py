@@ -32,7 +32,7 @@ class SQLiteIdentityRepository:
     _INITIALIZE_ATTEMPTS = 6
     _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
-    _SCHEMA_VERSION = 1
+    _SCHEMA_VERSION = 2
     _EXPECTED_COLUMN_DEFINITIONS = {
         "users": {
             "user_id": ("TEXT", True, 1),
@@ -51,6 +51,7 @@ class SQLiteIdentityRepository:
             "created_at": ("TEXT", True, 0),
             "expires_at": ("TEXT", True, 0),
             "revoked_at": ("TEXT", False, 0),
+            "csrf_hash": ("TEXT", False, 0),
         },
         "identity_schema_migrations": {
             "version": ("INTEGER", False, 1),
@@ -104,6 +105,7 @@ class SQLiteIdentityRepository:
             if str(journal_mode).lower() != "wal":
                 connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("BEGIN IMMEDIATE")
+            self._migrate_legacy_auth_sessions(connection)
             self._validate_owned_tables(connection, existing_only=True)
             self._create_schema(connection)
             self._validate_owned_tables(connection, existing_only=False)
@@ -111,12 +113,15 @@ class SQLiteIdentityRepository:
                 "INSERT OR IGNORE INTO roles(role) VALUES (?)",
                 (("user",), ("admin",)),
             )
-            connection.execute(
+            connection.executemany(
                 """
                 INSERT OR IGNORE INTO identity_schema_migrations(version, applied_at)
                 VALUES (?, ?)
                 """,
-                (self._SCHEMA_VERSION, self._now().isoformat()),
+                (
+                    (version, self._now().isoformat())
+                    for version in range(1, self._SCHEMA_VERSION + 1)
+                ),
             )
             versions = {
                 row["version"]
@@ -124,8 +129,23 @@ class SQLiteIdentityRepository:
                     "SELECT version FROM identity_schema_migrations"
                 ).fetchall()
             }
-            if versions != {self._SCHEMA_VERSION}:
+            if versions != set(range(1, self._SCHEMA_VERSION + 1)):
                 raise IdentityError("identity schema version is incompatible")
+
+    def _migrate_legacy_auth_sessions(self, connection: sqlite3.Connection) -> None:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_sessions'"
+        ).fetchone()
+        if exists is None:
+            return
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(auth_sessions)")
+        }
+        legacy_columns = frozenset(self._EXPECTED_COLUMN_DEFINITIONS["auth_sessions"]) - {
+            "csrf_hash"
+        }
+        if columns == legacy_columns:
+            connection.execute("ALTER TABLE auth_sessions ADD COLUMN csrf_hash TEXT")
 
     @staticmethod
     def _create_schema(connection: sqlite3.Connection) -> None:
@@ -156,7 +176,8 @@ class SQLiteIdentityRepository:
                 user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
-                revoked_at TEXT
+                revoked_at TEXT,
+                csrf_hash TEXT
             )
             """,
             """
@@ -389,17 +410,39 @@ class SQLiteIdentityRepository:
             "roles": frozenset(role["role"] for role in roles),
         }
 
+    def ensure_user_role(self, user_id: str, role: str) -> AuthenticatedUser:
+        if role not in self._ALLOWED_ROLES:
+            raise IdentityError("role must be known")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT email FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                raise IdentityError("user does not exist")
+            connection.execute(
+                "INSERT OR IGNORE INTO user_roles(user_id, role) VALUES (?, ?)",
+                (user_id, role),
+            )
+            roles = connection.execute(
+                "SELECT role FROM user_roles WHERE user_id = ?", (user_id,)
+            ).fetchall()
+        return AuthenticatedUser(
+            user_id, row["email"], frozenset(item["role"] for item in roles)
+        )
+
     def create_session(
         self,
         user_id: str,
         raw_token: str,
         ttl_hours: int,
+        csrf_token: str | None = None,
     ) -> None:
         if type(ttl_hours) is not int or not 1 <= ttl_hours <= self._MAX_TTL_HOURS:
             raise IdentityError(
                 f"ttl_hours must be an integer from 1 to {self._MAX_TTL_HOURS}"
             )
         token_hash = self._token_hash(raw_token)
+        csrf_hash = self._token_hash(csrf_token) if csrf_token is not None else None
         created_at = self._now()
         expires_at = created_at + timedelta(hours=ttl_hours)
         try:
@@ -412,10 +455,16 @@ class SQLiteIdentityRepository:
                 connection.execute(
                     """
                     INSERT INTO auth_sessions(
-                        token_hash, user_id, created_at, expires_at, revoked_at
-                    ) VALUES (?, ?, ?, ?, NULL)
+                        token_hash, user_id, created_at, expires_at, revoked_at, csrf_hash
+                    ) VALUES (?, ?, ?, ?, NULL, ?)
                     """,
-                    (token_hash, user_id, created_at.isoformat(), expires_at.isoformat()),
+                    (
+                        token_hash,
+                        user_id,
+                        created_at.isoformat(),
+                        expires_at.isoformat(),
+                        csrf_hash,
+                    ),
                 )
         except sqlite3.IntegrityError as exc:
             if "UNIQUE constraint failed: auth_sessions.token_hash" in str(exc):
@@ -461,3 +510,22 @@ class SQLiteIdentityRepository:
                 """,
                 (self._now().isoformat(), token_hash),
             )
+
+    def get_session_csrf_hash(self, raw_token: str) -> str | None:
+        token_hash = self._token_hash(raw_token)
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT csrf_hash, expires_at, revoked_at
+                FROM auth_sessions
+                WHERE token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+        if (
+            row is None
+            or row["revoked_at"] is not None
+            or datetime.fromisoformat(row["expires_at"]) <= self._now()
+        ):
+            return None
+        return row["csrf_hash"]

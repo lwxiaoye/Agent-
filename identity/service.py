@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -32,7 +34,10 @@ class IdentityService:
         session_token = generate_session_token()
         csrf_token = secrets.token_urlsafe(32)
         self.repository.create_session(
-            record["user_id"], session_token, ttl_hours=self.session_hours
+            record["user_id"],
+            session_token,
+            ttl_hours=self.session_hours,
+            csrf_token=csrf_token,
         )
         user = self.repository.resolve_session(session_token)
         if user is None:  # Defensive: the session was just created.
@@ -51,6 +56,14 @@ class IdentityService:
         except IdentityError:
             pass
 
+    def verify_csrf(self, session_token: str, csrf_token: str) -> bool:
+        try:
+            expected_hash = self.repository.get_session_csrf_hash(session_token)
+        except IdentityError:
+            return False
+        supplied_hash = hashlib.sha256(csrf_token.encode("utf-8")).hexdigest()
+        return bool(expected_hash) and hmac.compare_digest(expected_hash, supplied_hash)
+
     def bootstrap_admin(
         self, email: str, password: str
     ) -> AuthenticatedUser | None:
@@ -61,9 +74,7 @@ class IdentityService:
         except IdentityError:
             existing = None
         if existing is not None:
-            return AuthenticatedUser(
-                existing["user_id"], existing["email"], existing["roles"]
-            )
+            return self.repository.ensure_user_role(existing["user_id"], "admin")
         try:
             return self.repository.create_user(
                 email, generate_password_hash(password), {"admin"}
@@ -72,6 +83,4 @@ class IdentityService:
             existing = self.repository.get_user_by_email(email)
             if existing is None:
                 raise
-            return AuthenticatedUser(
-                existing["user_id"], existing["email"], existing["roles"]
-            )
+            return self.repository.ensure_user_role(existing["user_id"], "admin")
