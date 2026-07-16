@@ -59,6 +59,23 @@ class SQLiteSkillRepository:
     _STATES = frozenset(
         {"STAGED", "PENDING_APPROVAL", "APPROVED", "ENABLED", "DISABLED", "REJECTED"}
     )
+    _SKILL_VERSIONS_TABLE_DEFINITION = """
+            CREATE TABLE IF NOT EXISTS skill_versions (
+                skill_id TEXT NOT NULL REFERENCES skills(skill_id) ON DELETE CASCADE,
+                version TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN (
+                    'STAGED', 'PENDING_APPROVAL', 'APPROVED', 'ENABLED',
+                    'DISABLED', 'REJECTED'
+                )),
+                manifest_json TEXT NOT NULL,
+                content_digest TEXT NOT NULL CHECK (length(content_digest) = 64),
+                package_digest TEXT NOT NULL CHECK (length(package_digest) = 64),
+                source_json TEXT NOT NULL,
+                staged_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (skill_id, version)
+            )
+            """
     _EXPECTED_COLUMNS = {
         "skills": {
             "skill_id": ("TEXT", True, 1),
@@ -164,6 +181,32 @@ class SQLiteSkillRepository:
                 SELECT RAISE(ABORT, 'skill approvals are append-only');
             END
         """,
+        "skill_approvals_valid_insert": """
+            CREATE TRIGGER skill_approvals_valid_insert
+            BEFORE INSERT ON skill_approvals
+            WHEN NOT (
+                trim(NEW.actor_user_id) <> ''
+                AND trim(NEW.approved_at) <> ''
+                AND EXISTS (
+                    SELECT 1 FROM skill_versions AS version_record
+                    WHERE version_record.skill_id = NEW.skill_id
+                      AND version_record.version = NEW.version
+                      AND version_record.state = 'PENDING_APPROVAL'
+                      AND version_record.content_digest = NEW.content_digest
+                      AND version_record.package_digest = NEW.package_digest
+                )
+                AND NEW.permissions_json = (
+                    SELECT json_group_array(permission)
+                    FROM (
+                        SELECT permission FROM skill_permissions
+                        WHERE skill_id = NEW.skill_id AND version = NEW.version
+                        ORDER BY permission
+                    )
+                )
+            ) BEGIN
+                SELECT RAISE(ABORT, 'invalid skill approval snapshot');
+            END
+        """,
         "skill_approvals_no_replace": """
             CREATE TRIGGER skill_approvals_no_replace
             BEFORE INSERT ON skill_approvals
@@ -219,6 +262,13 @@ class SQLiteSkillRepository:
                 SELECT RAISE(ABORT, 'skill execution events are append-only');
             END
         """,
+        "skill_versions_initial_state": """
+            CREATE TRIGGER skill_versions_initial_state
+            BEFORE INSERT ON skill_versions
+            WHEN NEW.state <> 'STAGED' BEGIN
+                SELECT RAISE(ABORT, 'invalid skill initial lifecycle state');
+            END
+        """,
         "skill_versions_immutable_insert": """
             CREATE TRIGGER skill_versions_immutable_insert
             BEFORE INSERT ON skill_versions
@@ -235,6 +285,39 @@ class SQLiteSkillRepository:
                 package_digest, source_json, staged_at
             ON skill_versions BEGIN
                 SELECT RAISE(ABORT, 'skill version content is immutable');
+            END
+        """,
+        "skill_versions_valid_state_transition": """
+            CREATE TRIGGER skill_versions_valid_state_transition
+            BEFORE UPDATE OF state ON skill_versions
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid skill lifecycle transition')
+                WHERE NOT (
+                (OLD.state = 'STAGED' AND NEW.state = 'PENDING_APPROVAL')
+                OR (OLD.state = 'PENDING_APPROVAL' AND NEW.state = 'APPROVED')
+                OR (OLD.state = 'PENDING_APPROVAL' AND NEW.state = 'REJECTED')
+                OR (OLD.state = 'APPROVED' AND NEW.state = 'ENABLED')
+                OR (OLD.state = 'ENABLED' AND NEW.state = 'DISABLED')
+                OR (OLD.state = 'DISABLED' AND NEW.state = 'ENABLED')
+                );
+                SELECT RAISE(ABORT, 'missing valid skill approval snapshot')
+                WHERE NEW.state IN ('APPROVED', 'ENABLED')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM skill_approvals AS approval
+                    WHERE approval.skill_id = NEW.skill_id
+                      AND approval.version = NEW.version
+                      AND approval.content_digest = NEW.content_digest
+                      AND approval.package_digest = NEW.package_digest
+                      AND approval.permissions_json = (
+                        SELECT json_group_array(permission)
+                        FROM (
+                            SELECT permission FROM skill_permissions
+                            WHERE skill_id = NEW.skill_id
+                              AND version = NEW.version
+                            ORDER BY permission
+                        )
+                      )
+                  );
             END
         """,
         "skill_versions_no_delete": """
@@ -337,23 +420,7 @@ class SQLiteSkillRepository:
                 created_at TEXT NOT NULL
             )
             """,
-            """
-            CREATE TABLE IF NOT EXISTS skill_versions (
-                skill_id TEXT NOT NULL REFERENCES skills(skill_id) ON DELETE CASCADE,
-                version TEXT NOT NULL,
-                state TEXT NOT NULL CHECK (state IN (
-                    'STAGED', 'PENDING_APPROVAL', 'APPROVED', 'ENABLED',
-                    'DISABLED', 'REJECTED'
-                )),
-                manifest_json TEXT NOT NULL,
-                content_digest TEXT NOT NULL CHECK (length(content_digest) = 64),
-                package_digest TEXT NOT NULL CHECK (length(package_digest) = 64),
-                source_json TEXT NOT NULL,
-                staged_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (skill_id, version)
-            )
-            """,
+            cls._SKILL_VERSIONS_TABLE_DEFINITION,
             """
             CREATE TABLE IF NOT EXISTS skill_permissions (
                 skill_id TEXT NOT NULL,
@@ -504,16 +571,12 @@ class SQLiteSkillRepository:
         if any(fragment not in sql for fragment in required_fragments.get(table_name, ())):
             raise SkillStateError(f"Skill table {table_name} has incompatible constraints")
         if table_name == "skill_versions":
-            matches = re.findall(
-                r"CHECK\s*\(\s*STATE\s+IN\s*\(\s*((?:'[A-Z_]+'\s*,\s*)*'[A-Z_]+'\s*)\)\s*\)",
-                sql,
+            expected_sql = cls._normalize_sql(
+                cls._SKILL_VERSIONS_TABLE_DEFINITION.replace(
+                    "CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1
+                )
             )
-            states = (
-                re.findall(r"'([A-Z_]+)'", matches[0])
-                if len(matches) == 1
-                else []
-            )
-            if len(states) != len(cls._STATES) or frozenset(states) != cls._STATES:
+            if cls._normalize_sql(sql_row["sql"]) != expected_sql:
                 raise SkillStateError(
                     "Skill table skill_versions has incompatible lifecycle constraints"
                 )
@@ -764,8 +827,26 @@ class SQLiteSkillRepository:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT manifest_json FROM skill_versions
-                WHERE state = 'ENABLED' ORDER BY skill_id
+                SELECT version_record.manifest_json
+                FROM skill_versions AS version_record
+                WHERE version_record.state = 'ENABLED'
+                  AND EXISTS (
+                    SELECT 1 FROM skill_approvals AS approval
+                    WHERE approval.skill_id = version_record.skill_id
+                      AND approval.version = version_record.version
+                      AND approval.content_digest = version_record.content_digest
+                      AND approval.package_digest = version_record.package_digest
+                      AND approval.permissions_json = (
+                        SELECT json_group_array(permission)
+                        FROM (
+                            SELECT permission FROM skill_permissions
+                            WHERE skill_id = version_record.skill_id
+                              AND version = version_record.version
+                            ORDER BY permission
+                        )
+                      )
+                  )
+                ORDER BY version_record.skill_id
                 LIMIT ? OFFSET ?
                 """,
                 (limit, offset),

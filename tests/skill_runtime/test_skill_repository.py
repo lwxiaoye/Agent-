@@ -358,6 +358,155 @@ def test_initialization_ignores_lifecycle_check_spoofed_in_sql_comment(tmp_path)
         SQLiteSkillRepository(database)
 
 
+def test_initialization_rejects_lifecycle_check_spoofed_in_sql_string_literal(
+    tmp_path,
+):
+    source_database = tmp_path / "source.sqlite3"
+    SQLiteSkillRepository(source_database)
+    with sqlite3.connect(source_database) as connection:
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='skill_versions'"
+        ).fetchone()[0]
+    expected_check = """CHECK (state IN (
+                    'STAGED', 'PENDING_APPROVAL', 'APPROVED', 'ENABLED',
+                    'DISABLED', 'REJECTED'
+                ))"""
+    incompatible = definition.replace(
+        expected_check,
+        "CHECK (state <> '') CHECK (source_json <> \"" + expected_check + "\")",
+    )
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(incompatible)
+
+    with pytest.raises(SkillStateError, match="lifecycle"):
+        SQLiteSkillRepository(database)
+
+
+def test_sqlite_rejects_direct_invalid_lifecycle_transition(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        with pytest.raises(sqlite3.IntegrityError, match="lifecycle transition"):
+            connection.execute(
+                """
+                UPDATE skill_versions SET state = 'ENABLED'
+                WHERE skill_id = 'search' AND version = '1.0.0'
+                """
+            )
+
+    assert repo.get_version("search", "1.0.0").state == "STAGED"
+    assert repo.list_callable() == []
+
+
+def test_sqlite_rejects_version_inserted_outside_staged_state(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        with pytest.raises(sqlite3.IntegrityError, match="initial lifecycle state"):
+            connection.execute(
+                """
+                INSERT INTO skill_versions(
+                    skill_id, version, state, manifest_json, content_digest,
+                    package_digest, source_json, staged_at, updated_at
+                )
+                SELECT skill_id, '2.0.0', 'ENABLED', manifest_json, content_digest,
+                       package_digest, source_json, staged_at, updated_at
+                FROM skill_versions WHERE skill_id = 'search' AND version = '1.0.0'
+                """
+            )
+
+
+def test_sqlite_rejects_forged_approval_snapshot(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE skill_versions SET state = 'PENDING_APPROVAL'"
+        )
+        content_digest = connection.execute(
+            "SELECT content_digest FROM skill_versions"
+        ).fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError, match="approval snapshot"):
+            connection.execute(
+                """
+                INSERT INTO skill_approvals(
+                    skill_id, version, actor_user_id, approved_at, content_digest,
+                    package_digest, permissions_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "search",
+                    "1.0.0",
+                    "admin",
+                    "2026-07-16T00:00:00+00:00",
+                    content_digest,
+                    "b" * 64,
+                    '["filesystem:temp","network:none"]',
+                ),
+            )
+
+
+def test_sqlite_requires_approval_snapshot_before_approved_state(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE skill_versions SET state = 'PENDING_APPROVAL'"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="approval snapshot"):
+            connection.execute("UPDATE skill_versions SET state = 'APPROVED'")
+
+
+def test_sqlite_requires_approval_snapshot_before_enabled_state(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        trigger_sql = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type = 'trigger' AND name = 'skill_versions_valid_state_transition'
+            """
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER skill_versions_valid_state_transition")
+        connection.execute("UPDATE skill_versions SET state = 'APPROVED'")
+        connection.execute(trigger_sql)
+
+        with pytest.raises(sqlite3.IntegrityError, match="approval snapshot"):
+            connection.execute("UPDATE skill_versions SET state = 'ENABLED'")
+
+
+def test_list_callable_excludes_enabled_version_without_matching_approval_snapshot(
+    tmp_path,
+):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteSkillRepository(database)
+    repo.stage_version(manifest(), "a" * 64, {"type": "zip"})
+
+    with sqlite3.connect(database) as connection:
+        trigger_sql = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type = 'trigger' AND name = 'skill_versions_valid_state_transition'
+            """
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER skill_versions_valid_state_transition")
+        connection.execute("UPDATE skill_versions SET state = 'ENABLED'")
+        connection.execute(trigger_sql)
+
+    assert repo.list_callable() == []
+
+
 @pytest.mark.parametrize(
     ("trigger_name", "table_name"),
     [
