@@ -260,7 +260,7 @@ def test_contract_models_and_declared_collections_are_immutable() -> None:
             collection.append("mutation")
 
 
-def test_nested_json_values_are_deeply_immutable() -> None:
+def test_nested_json_values_are_defensively_isolated() -> None:
     route = RouteDecision(
         skill_id="customer-search",
         version="1.2.3",
@@ -281,16 +281,22 @@ def test_nested_json_values_are_deeply_immutable() -> None:
         peak_memory_bytes=4096,
     )
     manifest = SkillManifest.model_validate(valid_manifest())
+    original_dumps = [
+        manifest.model_dump(),
+        route.model_dump(),
+        envelope.model_dump(),
+        result.model_dump(),
+    ]
 
-    for mapping in (
+    mappings = (
         manifest.input_schema,
         manifest.output_schema,
         route.arguments,
         envelope.arguments,
         result.data,
-    ):
-        with pytest.raises(TypeError):
-            mapping["injected"] = True
+    )
+    for mapping in mappings:
+        mapping["injected"] = True
 
     for nested_list in (
         manifest.input_schema["required"],
@@ -298,11 +304,15 @@ def test_nested_json_values_are_deeply_immutable() -> None:
         envelope.arguments["filters"]["states"],
         result.data["records"],
     ):
-        with pytest.raises((AttributeError, TypeError)):
-            nested_list.append("mutation")
+        nested_list.append("mutation")
 
-    with pytest.raises(TypeError):
-        manifest.input_schema["properties"]["customer_id"]["type"] = "integer"
+    input_schema = manifest.input_schema
+    input_schema["properties"]["customer_id"]["type"] = "integer"
+
+    assert manifest.model_dump() == original_dumps[0]
+    assert route.model_dump() == original_dumps[1]
+    assert envelope.model_dump() == original_dumps[2]
+    assert result.model_dump() == original_dumps[3]
 
 
 def test_frozen_json_containers_cannot_be_reinitialized() -> None:
@@ -319,6 +329,58 @@ def test_frozen_json_containers_cannot_be_reinitialized() -> None:
     route.arguments["filters"]["states"].__init__(["mutated"])
 
     assert route.model_dump() == original
+
+
+def test_json_properties_return_defensive_copies_against_base_mutators() -> None:
+    manifest = SkillManifest.model_validate(valid_manifest())
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"filters": {"states": ["active"]}},
+    )
+    envelope_data = valid_envelope()
+    envelope_data["arguments"] = {"filters": {"states": ["active"]}}
+    envelope = ExecutionEnvelope.model_validate(envelope_data)
+    result = ExecutionResult(
+        execution_id="exec-123",
+        status="success",
+        data={"records": [{"name": "Ada"}]},
+        public_message="Customer found.",
+        duration_ms=10,
+        cpu_time_ms=3,
+        peak_memory_bytes=4096,
+    )
+    original_dumps = [
+        manifest.model_dump(),
+        route.model_dump(),
+        envelope.model_dump(),
+        result.model_dump(),
+    ]
+
+    input_schema = manifest.input_schema
+    output_schema = manifest.output_schema
+    route_arguments = route.arguments
+    envelope_arguments = envelope.arguments
+    result_data = result.data
+    for payload in (
+        input_schema,
+        output_schema,
+        route_arguments,
+        envelope_arguments,
+        result_data,
+    ):
+        dict.__setitem__(payload, "injected", True)
+    list.append(input_schema["required"], "injected")
+    list.append(route_arguments["filters"]["states"], "mutated")
+    list.append(envelope_arguments["filters"]["states"], "mutated")
+    list.append(result_data["records"], {"name": "Mallory"})
+
+    assert manifest.model_dump() == original_dumps[0]
+    assert route.model_dump() == original_dumps[1]
+    assert envelope.model_dump() == original_dumps[2]
+    assert result.model_dump() == original_dumps[3]
 
 
 def test_contract_dumps_round_trip_deterministically() -> None:
@@ -346,6 +408,66 @@ def test_contract_dumps_round_trip_deterministically() -> None:
         encoded = contract.model_dump_json()
         assert type(contract).model_validate(dumped).model_dump() == dumped
         assert type(contract).model_validate_json(encoded).model_dump_json() == encoded
+
+
+def test_json_payload_dumps_use_only_public_contract_aliases() -> None:
+    manifest = SkillManifest.model_validate(valid_manifest())
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"customer_id": "C-123"},
+    )
+    envelope = ExecutionEnvelope.model_validate(valid_envelope())
+    result = ExecutionResult(
+        execution_id="exec-123",
+        status="success",
+        data={"name": "Ada"},
+        public_message="Customer found.",
+        duration_ms=10,
+        cpu_time_ms=3,
+        peak_memory_bytes=4096,
+    )
+
+    assert {"input_schema", "output_schema"} <= manifest.model_dump().keys()
+    assert "arguments" in route.model_dump()
+    assert "arguments" in envelope.model_dump()
+    assert "data" in result.model_dump()
+    for contract in (manifest, route, envelope, result):
+        assert not any(key.endswith("_json") for key in contract.model_dump())
+
+
+def test_canonical_json_is_order_independent() -> None:
+    common = {
+        "skill_id": "customer-search",
+        "version": "1.2.3",
+        "confidence": 0.99,
+        "reason": "matched customer lookup request",
+    }
+    left = RouteDecision(**common, arguments={"z": 1, "a": {"y": 2, "x": 3}})
+    right = RouteDecision(**common, arguments={"a": {"x": 3, "y": 2}, "z": 1})
+
+    assert left.arguments_json == right.arguments_json
+    assert left.model_dump_json() == right.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "invalid_json",
+    [
+        {"outer": {1: "non-string key"}},
+        {"outer": [object()]},
+    ],
+)
+def test_json_payloads_reject_non_json_values(invalid_json: object) -> None:
+    with pytest.raises(ValidationError):
+        RouteDecision(
+            skill_id="customer-search",
+            version="1.2.3",
+            confidence=0.99,
+            reason="matched customer lookup request",
+            arguments=invalid_json,
+        )
 
 
 def test_jsonschema_accepts_manifest_schemas_directly() -> None:
@@ -389,15 +511,29 @@ def test_model_copy_updates_are_revalidated() -> None:
     with pytest.raises(ValidationError):
         routing.model_copy(update={"threshold": 2.0})
 
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"customer_id": "C-123"},
+    )
+    copied = route.model_copy(update={"arguments": {"customer_id": "C-456"}})
+    assert copied.arguments == {"customer_id": "C-456"}
+    with pytest.raises(ValidationError):
+        route.model_copy(update={"arguments": {"score": float("nan")}})
+
 
 def test_deep_model_copy_remains_supported_and_immutable() -> None:
     manifest = SkillManifest.model_validate(valid_manifest())
 
     copied = manifest.model_copy(deep=True)
+    copied_dump = copied.model_dump()
+    schema_copy = copied.input_schema
+    schema_copy["injected"] = True
 
     assert copied == manifest
-    with pytest.raises(TypeError):
-        copied.input_schema["injected"] = True
+    assert copied.model_dump() == copied_dump
 
 
 def test_execution_result_rejects_extra_fields() -> None:

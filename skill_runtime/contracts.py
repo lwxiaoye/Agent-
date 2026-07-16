@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
     AfterValidator,
@@ -105,88 +106,47 @@ PublicText = Annotated[
 ]
 
 
-def _immutable_container(*args: object, **kwargs: object) -> None:
-    raise TypeError("validated JSON containers are immutable")
-
-
-class FrozenJsonDict(dict[str, object]):
-    """A deterministic immutable dict recognized by JSON Schema consumers."""
-
-    def __new__(cls, values: Mapping[str, object]) -> FrozenJsonDict:
-        instance = dict.__new__(cls)
-        dict.__init__(instance, sorted(values.items()))
-        return instance
-
-    def __init__(self, values: Mapping[str, object]) -> None:
-        pass
-
-    __setitem__ = _immutable_container
-    __delitem__ = _immutable_container
-    __ior__ = _immutable_container
-    clear = _immutable_container
-    pop = _immutable_container
-    popitem = _immutable_container
-    setdefault = _immutable_container
-    update = _immutable_container
-
-    def __deepcopy__(self, memo: dict[int, object]) -> FrozenJsonDict:
-        return self
-
-
-class FrozenJsonList(list[object]):
-    """An immutable list recognized as an array by JSON Schema consumers."""
-
-    def __new__(cls, values: tuple[object, ...]) -> FrozenJsonList:
-        instance = list.__new__(cls)
-        list.__init__(instance, values)
-        return instance
-
-    def __init__(self, values: tuple[object, ...]) -> None:
-        pass
-
-    __setitem__ = _immutable_container
-    __delitem__ = _immutable_container
-    __iadd__ = _immutable_container
-    __imul__ = _immutable_container
-    append = _immutable_container
-    clear = _immutable_container
-    extend = _immutable_container
-    insert = _immutable_container
-    pop = _immutable_container
-    remove = _immutable_container
-    reverse = _immutable_container
-    sort = _immutable_container
-
-    def __deepcopy__(self, memo: dict[int, object]) -> FrozenJsonList:
-        return self
-
-
-def _freeze_json(value: object) -> object:
+def _validate_json_value(value: object) -> object:
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError("JSON numbers must be finite")
-    if isinstance(value, (FrozenJsonDict, FrozenJsonList)):
+    if value is None or isinstance(value, (str, bool, int, float)):
         return value
     if isinstance(value, Mapping):
-        return FrozenJsonDict(
-            {str(key): _freeze_json(item) for key, item in value.items()}
-        )
-    if isinstance(value, (list, tuple)):
-        return FrozenJsonList(tuple(_freeze_json(item) for item in value))
-    return value
+        normalized: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON object keys must be strings")
+            normalized[key] = _validate_json_value(item)
+        return normalized
+    if isinstance(value, list):
+        return [_validate_json_value(item) for item in value]
+    raise ValueError(f"unsupported JSON value type: {type(value).__name__}")
 
 
-def _thaw_json(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {key: _thaw_json(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_thaw_json(item) for item in value]
-    return value
+def _canonical_json(value: object) -> str:
+    return json.dumps(
+        _validate_json_value(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _parse_json(value: str) -> object:
+    return json.loads(value)
 
 
 class StrictModel(BaseModel):
     """Base class for payloads that reject unrecognized fields."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+        validate_by_alias=True,
+        validate_by_name=False,
+        serialize_by_alias=True,
+    )
 
     def model_copy(
         self, *, update: Mapping[str, Any] | None = None, deep: bool = False
@@ -233,8 +193,12 @@ class SkillManifest(StrictModel):
     when_not_to_use: tuple[NonEmptyText, ...] = Field(min_length=1, max_length=100)
     examples: tuple[NonEmptyText, ...] = Field(max_length=100)
     negative_examples: tuple[NonEmptyText, ...] = Field(max_length=100)
-    input_schema: dict[str, JsonValue]
-    output_schema: dict[str, JsonValue]
+    input_schema_json: str = Field(
+        alias="input_schema", serialization_alias="input_schema", repr=False
+    )
+    output_schema_json: str = Field(
+        alias="output_schema", serialization_alias="output_schema", repr=False
+    )
     entrypoint: str
     permissions: tuple[Permission, ...] = Field(min_length=1, max_length=100)
     resource_limits: ResourceLimits
@@ -243,20 +207,28 @@ class SkillManifest(StrictModel):
         default_factory=tuple, max_length=100
     )
 
-    @field_validator("input_schema", "output_schema")
+    @field_validator("input_schema_json", "output_schema_json", mode="before")
     @classmethod
-    def validate_strict_object_schema(
-        cls, value: dict[str, JsonValue]
-    ) -> object:
-        if value.get("type") != "object":
+    def validate_strict_object_schema(cls, value: object) -> str:
+        canonical = _canonical_json(value)
+        schema = _parse_json(canonical)
+        if not isinstance(schema, dict) or schema.get("type") != "object":
             raise ValueError("Skill schemas must describe JSON objects")
-        if value.get("additionalProperties") is not False:
+        if schema.get("additionalProperties") is not False:
             raise ValueError("Skill schemas must set additionalProperties to false")
-        return _freeze_json(value)
+        return canonical
 
-    @field_serializer("input_schema", "output_schema")
-    def serialize_schemas(self, value: object) -> object:
-        return _thaw_json(value)
+    @field_serializer("input_schema_json", "output_schema_json")
+    def serialize_schemas(self, value: str) -> object:
+        return _parse_json(value)
+
+    @property
+    def input_schema(self) -> dict[str, JsonValue]:
+        return cast(dict[str, JsonValue], _parse_json(self.input_schema_json))
+
+    @property
+    def output_schema(self) -> dict[str, JsonValue]:
+        return cast(dict[str, JsonValue], _parse_json(self.output_schema_json))
 
     @field_validator("entrypoint")
     @classmethod
@@ -304,16 +276,24 @@ class RouteDecision(StrictModel):
     version: Version
     confidence: float = Field(ge=0.0, le=1.0)
     reason: PublicText
-    arguments: dict[str, JsonValue]
+    arguments_json: str = Field(
+        alias="arguments", serialization_alias="arguments", repr=False
+    )
 
-    @field_validator("arguments")
+    @field_validator("arguments_json", mode="before")
     @classmethod
-    def freeze_arguments(cls, value: dict[str, JsonValue]) -> object:
-        return _freeze_json(value)
+    def canonicalize_arguments(cls, value: object) -> str:
+        if not isinstance(value, Mapping):
+            raise ValueError("arguments must be a JSON object")
+        return _canonical_json(value)
 
-    @field_serializer("arguments")
-    def serialize_arguments(self, value: object) -> object:
-        return _thaw_json(value)
+    @field_serializer("arguments_json")
+    def serialize_arguments(self, value: str) -> object:
+        return _parse_json(value)
+
+    @property
+    def arguments(self) -> dict[str, JsonValue]:
+        return cast(dict[str, JsonValue], _parse_json(self.arguments_json))
 
 
 class ExecutionEnvelope(StrictModel):
@@ -323,7 +303,9 @@ class ExecutionEnvelope(StrictModel):
     skill_id: SkillId
     version: Version
     package_digest: PackageDigest
-    arguments: dict[str, JsonValue]
+    arguments_json: str = Field(
+        alias="arguments", serialization_alias="arguments", repr=False
+    )
     permissions: tuple[Permission, ...] = Field(min_length=1, max_length=100)
     approved_domains: tuple[ApprovedDomain, ...] = Field(
         default_factory=tuple, max_length=100
@@ -333,14 +315,20 @@ class ExecutionEnvelope(StrictModel):
     issued_at: datetime
     expires_at: datetime
 
-    @field_validator("arguments")
+    @field_validator("arguments_json", mode="before")
     @classmethod
-    def freeze_arguments(cls, value: dict[str, JsonValue]) -> object:
-        return _freeze_json(value)
+    def canonicalize_arguments(cls, value: object) -> str:
+        if not isinstance(value, Mapping):
+            raise ValueError("arguments must be a JSON object")
+        return _canonical_json(value)
 
-    @field_serializer("arguments")
-    def serialize_arguments(self, value: object) -> object:
-        return _thaw_json(value)
+    @field_serializer("arguments_json")
+    def serialize_arguments(self, value: str) -> object:
+        return _parse_json(value)
+
+    @property
+    def arguments(self) -> dict[str, JsonValue]:
+        return cast(dict[str, JsonValue], _parse_json(self.arguments_json))
 
     @model_validator(mode="after")
     def validate_envelope(self) -> ExecutionEnvelope:
@@ -386,21 +374,29 @@ class ErrorCode(str, Enum):
 class ExecutionResult(StrictModel):
     execution_id: OpaqueId
     status: ExecutionStatus
-    data: JsonValue | None = None
+    data_json: str | None = Field(
+        default=None, alias="data", serialization_alias="data", repr=False
+    )
     error_code: ErrorCode | None = Field(default=None, exclude_if=lambda value: value is None)
     public_message: PublicText
     duration_ms: int = Field(ge=0)
     cpu_time_ms: int = Field(ge=0)
     peak_memory_bytes: int = Field(ge=0)
 
-    @field_validator("data")
+    @field_validator("data_json", mode="before")
     @classmethod
-    def freeze_data(cls, value: JsonValue | None) -> object:
-        return _freeze_json(value)
+    def canonicalize_data(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return _canonical_json(value)
 
-    @field_serializer("data")
-    def serialize_data(self, value: object) -> object:
-        return _thaw_json(value)
+    @field_serializer("data_json")
+    def serialize_data(self, value: str | None) -> object:
+        return None if value is None else _parse_json(value)
+
+    @property
+    def data(self) -> JsonValue | None:
+        return cast(JsonValue | None, None if self.data_json is None else _parse_json(self.data_json))
 
     @model_validator(mode="after")
     def validate_error_code(self) -> ExecutionResult:
