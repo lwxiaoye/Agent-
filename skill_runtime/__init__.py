@@ -10,6 +10,7 @@ from .contracts import (
     RoutingPolicy,
     SkillManifest,
 )
+from .importer import ImportedSkillPackage, PackageImportError, SkillPackageImporter
 from .repository import (
     SkillExecutionEventRecord,
     SkillInvocationRecord,
@@ -27,6 +28,9 @@ __all__ = [
     "RouteDecision",
     "RoutingPolicy",
     "SkillManifest",
+    "ImportedSkillPackage",
+    "PackageImportError",
+    "SkillPackageImporter",
     "SkillExecutionEventRecord",
     "SkillInvocationRecord",
     "SkillStateError",
