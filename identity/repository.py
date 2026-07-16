@@ -35,18 +35,18 @@ class SQLiteIdentityRepository:
     _SCHEMA_VERSION = 1
     _EXPECTED_COLUMN_DEFINITIONS = {
         "users": {
-            "user_id": ("TEXT", False, 1),
+            "user_id": ("TEXT", True, 1),
             "email": ("TEXT", True, 0),
             "password_hash": ("TEXT", True, 0),
             "created_at": ("TEXT", True, 0),
         },
-        "roles": {"role": ("TEXT", False, 1)},
+        "roles": {"role": ("TEXT", True, 1)},
         "user_roles": {
             "user_id": ("TEXT", True, 1),
             "role": ("TEXT", True, 2),
         },
         "auth_sessions": {
-            "token_hash": ("TEXT", False, 1),
+            "token_hash": ("TEXT", True, 1),
             "user_id": ("TEXT", True, 0),
             "created_at": ("TEXT", True, 0),
             "expires_at": ("TEXT", True, 0),
@@ -132,7 +132,7 @@ class SQLiteIdentityRepository:
         statements = (
             """
             CREATE TABLE IF NOT EXISTS users (
-                user_id TEXT PRIMARY KEY,
+                user_id TEXT PRIMARY KEY NOT NULL,
                 email TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL
@@ -140,7 +140,7 @@ class SQLiteIdentityRepository:
             """,
             """
             CREATE TABLE IF NOT EXISTS roles (
-                role TEXT PRIMARY KEY CHECK (role IN ('user', 'admin'))
+                role TEXT PRIMARY KEY NOT NULL CHECK (role IN ('user', 'admin'))
             )
             """,
             """
@@ -152,7 +152,7 @@ class SQLiteIdentityRepository:
             """,
             """
             CREATE TABLE IF NOT EXISTS auth_sessions (
-                token_hash TEXT PRIMARY KEY,
+                token_hash TEXT PRIMARY KEY NOT NULL,
                 user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
@@ -224,9 +224,11 @@ class SQLiteIdentityRepository:
                 raise IdentityError(
                     f"identity table {table_name} column {column_name} has invalid type"
                 )
-            if required_not_null and not column["notnull"]:
+            if bool(column["notnull"]) != required_not_null:
+                expected_nullability = "NOT NULL" if required_not_null else "NULL"
                 raise IdentityError(
-                    f"identity table {table_name} column {column_name} must be NOT NULL"
+                    f"identity table {table_name} column {column_name} must be "
+                    f"{expected_nullability}"
                 )
             if column["pk"] != primary_key_position:
                 raise IdentityError(
@@ -287,7 +289,7 @@ class SQLiteIdentityRepository:
         for index in connection.execute(
             f"PRAGMA index_list({table_name})"
         ).fetchall():
-            if not index["unique"]:
+            if not index["unique"] or index["partial"]:
                 continue
             index_name = str(index["name"]).replace('"', '""')
             columns = tuple(

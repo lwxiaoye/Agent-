@@ -235,7 +235,7 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         connection.execute(
             """
             CREATE TABLE users (
-                user_id TEXT PRIMARY KEY,
+                user_id TEXT PRIMARY KEY NOT NULL,
                 email TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL CHECK (password_hash != 'rejected-hash'),
                 created_at TEXT NOT NULL
@@ -265,13 +265,13 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         (
             "users",
             """
-            user_id TEXT PRIMARY KEY,
+            user_id TEXT PRIMARY KEY NOT NULL,
             email TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             created_at TEXT NOT NULL
             """,
         ),
-        ("roles", "role TEXT PRIMARY KEY"),
+        ("roles", "role TEXT PRIMARY KEY NOT NULL"),
         (
             "user_roles",
             "user_id TEXT NOT NULL, role TEXT NOT NULL",
@@ -283,7 +283,7 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         (
             "auth_sessions",
             """
-            token_hash TEXT,
+            token_hash TEXT NOT NULL,
             user_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
@@ -293,7 +293,7 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         (
             "auth_sessions",
             """
-            token_hash TEXT PRIMARY KEY,
+            token_hash TEXT PRIMARY KEY NOT NULL,
             user_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
@@ -303,7 +303,7 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         (
             "users",
             """
-            user_id TEXT PRIMARY KEY,
+            user_id TEXT PRIMARY KEY NOT NULL,
             email INTEGER NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             created_at TEXT NOT NULL
@@ -312,7 +312,7 @@ def test_unexpected_user_integrity_error_has_safe_generic_message(tmp_path):
         (
             "auth_sessions",
             """
-            token_hash TEXT PRIMARY KEY,
+            token_hash TEXT PRIMARY KEY NOT NULL,
             user_id TEXT,
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
@@ -340,3 +340,115 @@ def test_initialization_rejects_owned_tables_with_missing_constraints(
             """
         ).fetchone()
     assert migration_table is None
+
+
+def test_initialization_rejects_partial_unique_email_index(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE users (
+                user_id TEXT PRIMARY KEY NOT NULL,
+                email TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX partial_users_email
+            ON users(email) WHERE email LIKE '%@example.com'
+            """
+        )
+
+    with pytest.raises(IdentityError, match="users"):
+        SQLiteIdentityRepository(database)
+
+
+def test_initialization_rejects_nonnullable_revoked_at(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE auth_sessions (
+                token_hash TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT NOT NULL
+            )
+            """
+        )
+
+    with pytest.raises(IdentityError, match="auth_sessions"):
+        SQLiteIdentityRepository(database)
+
+
+@pytest.mark.parametrize(
+    ("table_name", "definition"),
+    [
+        (
+            "users",
+            """
+            user_id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+            """,
+        ),
+        (
+            "roles",
+            "role TEXT PRIMARY KEY CHECK (role IN ('user', 'admin'))",
+        ),
+        (
+            "auth_sessions",
+            """
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT
+            """,
+        ),
+    ],
+)
+def test_initialization_rejects_nullable_text_primary_keys(
+    tmp_path, table_name, definition
+):
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(f"CREATE TABLE {table_name} ({definition})")
+
+    with pytest.raises(IdentityError, match=table_name):
+        SQLiteIdentityRepository(database)
+
+
+@pytest.mark.parametrize("table_name", ["users", "roles", "auth_sessions"])
+def test_initialized_schema_rejects_null_identity_keys(tmp_path, table_name):
+    database = tmp_path / "app.sqlite3"
+    repo = SQLiteIdentityRepository(database)
+    user = repo.create_user("owner@example.com", "password-hash", {"user"})
+    statements = {
+        "users": (
+            """
+            INSERT INTO users(user_id, email, password_hash, created_at)
+            VALUES (NULL, 'other@example.com', 'hash', 'now')
+            """,
+            (),
+        ),
+        "roles": ("INSERT INTO roles(role) VALUES (NULL)", ()),
+        "auth_sessions": (
+            """
+            INSERT INTO auth_sessions(token_hash, user_id, created_at, expires_at)
+            VALUES (NULL, ?, 'now', 'later')
+            """,
+            (user.user_id,),
+        ),
+    }
+
+    statement, parameters = statements[table_name]
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(statement, parameters)
