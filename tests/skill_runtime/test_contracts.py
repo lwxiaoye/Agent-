@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from skill_runtime.contracts import (
@@ -297,11 +298,27 @@ def test_nested_json_values_are_deeply_immutable() -> None:
         envelope.arguments["filters"]["states"],
         result.data["records"],
     ):
-        with pytest.raises(AttributeError):
+        with pytest.raises((AttributeError, TypeError)):
             nested_list.append("mutation")
 
     with pytest.raises(TypeError):
         manifest.input_schema["properties"]["customer_id"]["type"] = "integer"
+
+
+def test_frozen_json_containers_cannot_be_reinitialized() -> None:
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"filters": {"states": ["active"]}},
+    )
+    original = route.model_dump()
+
+    route.arguments.__init__({"injected": True})
+    route.arguments["filters"]["states"].__init__(["mutated"])
+
+    assert route.model_dump() == original
 
 
 def test_contract_dumps_round_trip_deterministically() -> None:
@@ -329,6 +346,38 @@ def test_contract_dumps_round_trip_deterministically() -> None:
         encoded = contract.model_dump_json()
         assert type(contract).model_validate(dumped).model_dump() == dumped
         assert type(contract).model_validate_json(encoded).model_dump_json() == encoded
+
+
+def test_jsonschema_accepts_manifest_schemas_directly() -> None:
+    manifest = SkillManifest.model_validate(valid_manifest())
+
+    Draft202012Validator.check_schema(manifest.input_schema)
+    Draft202012Validator.check_schema(manifest.output_schema)
+
+
+def test_jsonschema_validates_contract_arguments_directly() -> None:
+    manifest_data = valid_manifest()
+    input_schema = dict(manifest_data["input_schema"])
+    input_schema["properties"] = {
+        **input_schema["properties"],
+        "tags": {"type": "array", "items": {"type": "string"}},
+    }
+    manifest_data["input_schema"] = input_schema
+    manifest = SkillManifest.model_validate(manifest_data)
+    route = RouteDecision(
+        skill_id="customer-search",
+        version="1.2.3",
+        confidence=0.99,
+        reason="matched customer lookup request",
+        arguments={"customer_id": "C-123", "tags": ["priority"]},
+    )
+    envelope_data = valid_envelope()
+    envelope_data["arguments"] = {"customer_id": "C-123", "tags": ["priority"]}
+    envelope = ExecutionEnvelope.model_validate(envelope_data)
+    validator = Draft202012Validator(manifest.input_schema)
+
+    validator.validate(route.arguments)
+    validator.validate(envelope.arguments)
 
 
 def test_model_copy_updates_are_revalidated() -> None:

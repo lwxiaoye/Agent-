@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Literal, Self
@@ -105,54 +105,80 @@ PublicText = Annotated[
 ]
 
 
-class FrozenJsonMapping(Mapping[str, object]):
-    """Small, deterministic, tuple-backed immutable JSON object."""
+def _immutable_container(*args: object, **kwargs: object) -> None:
+    raise TypeError("validated JSON containers are immutable")
 
-    __slots__ = ("_items",)
+
+class FrozenJsonDict(dict[str, object]):
+    """A deterministic immutable dict recognized by JSON Schema consumers."""
+
+    def __new__(cls, values: Mapping[str, object]) -> FrozenJsonDict:
+        instance = dict.__new__(cls)
+        dict.__init__(instance, sorted(values.items()))
+        return instance
 
     def __init__(self, values: Mapping[str, object]) -> None:
-        object.__setattr__(self, "_items", tuple(sorted(values.items())))
+        pass
 
-    def __setattr__(self, name: str, value: object) -> None:
-        raise TypeError(f"{type(self).__name__} is immutable")
+    __setitem__ = _immutable_container
+    __delitem__ = _immutable_container
+    __ior__ = _immutable_container
+    clear = _immutable_container
+    pop = _immutable_container
+    popitem = _immutable_container
+    setdefault = _immutable_container
+    update = _immutable_container
 
-    def __getitem__(self, key: str) -> object:
-        for item_key, value in self._items:
-            if item_key == key:
-                return value
-        raise KeyError(key)
-
-    def __iter__(self) -> Iterator[str]:
-        return (key for key, _ in self._items)
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __deepcopy__(self, memo: dict[int, object]) -> FrozenJsonMapping:
+    def __deepcopy__(self, memo: dict[int, object]) -> FrozenJsonDict:
         return self
 
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}({dict(self._items)!r})"
+
+class FrozenJsonList(list[object]):
+    """An immutable list recognized as an array by JSON Schema consumers."""
+
+    def __new__(cls, values: tuple[object, ...]) -> FrozenJsonList:
+        instance = list.__new__(cls)
+        list.__init__(instance, values)
+        return instance
+
+    def __init__(self, values: tuple[object, ...]) -> None:
+        pass
+
+    __setitem__ = _immutable_container
+    __delitem__ = _immutable_container
+    __iadd__ = _immutable_container
+    __imul__ = _immutable_container
+    append = _immutable_container
+    clear = _immutable_container
+    extend = _immutable_container
+    insert = _immutable_container
+    pop = _immutable_container
+    remove = _immutable_container
+    reverse = _immutable_container
+    sort = _immutable_container
+
+    def __deepcopy__(self, memo: dict[int, object]) -> FrozenJsonList:
+        return self
 
 
 def _freeze_json(value: object) -> object:
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError("JSON numbers must be finite")
-    if isinstance(value, FrozenJsonMapping):
+    if isinstance(value, (FrozenJsonDict, FrozenJsonList)):
         return value
     if isinstance(value, Mapping):
-        return FrozenJsonMapping(
+        return FrozenJsonDict(
             {str(key): _freeze_json(item) for key, item in value.items()}
         )
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json(item) for item in value)
+        return FrozenJsonList(tuple(_freeze_json(item) for item in value))
     return value
 
 
 def _thaw_json(value: object) -> object:
     if isinstance(value, Mapping):
         return {key: _thaw_json(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_thaw_json(item) for item in value]
     return value
 
