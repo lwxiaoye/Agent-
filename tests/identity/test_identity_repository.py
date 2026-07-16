@@ -197,6 +197,71 @@ def test_concurrent_repository_construction_is_lock_safe(tmp_path):
         for future in futures:
             future.result()
 
+    renamed = tmp_path / "initialized.sqlite3"
+    database.rename(renamed)
+    renamed.unlink()
+
+
+def test_successful_repository_operations_release_database_file_immediately(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    repository = SQLiteIdentityRepository(database)
+    user = repository.create_user("owner@example.com", "password-hash", {"user"})
+    token = generate_session_token()
+    repository.create_session(user.user_id, token, 12)
+
+    assert repository.resolve_session(token) == user
+
+    renamed = tmp_path / "released.sqlite3"
+    database.rename(renamed)
+    renamed.unlink()
+
+
+def test_failed_initialization_releases_database_file_while_error_is_retained(tmp_path):
+    database = tmp_path / "app.sqlite3"
+    connection = sqlite3.connect(database)
+    try:
+        with connection:
+            connection.execute("CREATE TABLE users (user_id TEXT PRIMARY KEY)")
+    finally:
+        connection.close()
+
+    with pytest.raises(IdentityError, match="users") as captured:
+        SQLiteIdentityRepository(database)
+
+    assert captured.value.__traceback__ is not None
+    renamed = tmp_path / "rejected.sqlite3"
+    database.rename(renamed)
+    renamed.unlink()
+
+
+def test_connection_setup_error_releases_database_file_immediately(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "app.sqlite3"
+    original_connect = sqlite3.connect
+
+    class FailingPragmaConnection(sqlite3.Connection):
+        def execute(self, statement, parameters=(), /):
+            if statement == "PRAGMA busy_timeout = 5000":
+                raise sqlite3.OperationalError("injected pragma failure")
+            return super().execute(statement, parameters)
+
+    def connect_with_failing_pragma(*args, **kwargs):
+        kwargs["factory"] = FailingPragmaConnection
+        return original_connect(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "identity.repository.sqlite3.connect", connect_with_failing_pragma
+    )
+
+    with pytest.raises(IdentityError, match="could not initialize") as captured:
+        SQLiteIdentityRepository(database)
+
+    assert captured.value.__cause__ is not None
+    renamed = tmp_path / "pragma-failed.sqlite3"
+    database.rename(renamed)
+    renamed.unlink()
+
 
 @pytest.mark.parametrize(
     ("table_name", "definition"),
