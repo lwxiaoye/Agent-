@@ -477,6 +477,27 @@ def test_initialization_rejects_lowercase_lifecycle_literal(tmp_path):
         SQLiteSkillRepository(database)
 
 
+def test_initialization_rejects_nocase_approval_snapshot_collation(tmp_path):
+    source_database = tmp_path / "source.sqlite3"
+    SQLiteSkillRepository(source_database)
+    with sqlite3.connect(source_database) as connection:
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='table' AND name='skill_approvals'"
+        ).fetchone()[0]
+
+    incompatible = definition.replace(
+        "permissions_json TEXT NOT NULL",
+        "permissions_json TEXT COLLATE NOCASE NOT NULL",
+    )
+    database = tmp_path / "app.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(incompatible)
+
+    with pytest.raises(SkillStateError, match="skill_approvals"):
+        SQLiteSkillRepository(database)
+
+
 def test_initialization_ignores_lifecycle_check_spoofed_in_sql_comment(tmp_path):
     source_database = tmp_path / "source.sqlite3"
     SQLiteSkillRepository(source_database)

@@ -76,6 +76,21 @@ class SQLiteSkillRepository:
                 PRIMARY KEY (skill_id, version)
             )
             """
+    _SKILL_APPROVALS_TABLE_DEFINITION = """
+            CREATE TABLE IF NOT EXISTS skill_approvals (
+                approval_id INTEGER PRIMARY KEY,
+                skill_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                actor_user_id TEXT NOT NULL,
+                approved_at TEXT NOT NULL,
+                content_digest TEXT NOT NULL CHECK (length(content_digest) = 64),
+                package_digest TEXT NOT NULL CHECK (length(package_digest) = 64),
+                permissions_json TEXT NOT NULL,
+                UNIQUE (skill_id, version),
+                FOREIGN KEY (skill_id, version)
+                    REFERENCES skill_versions(skill_id, version) ON DELETE CASCADE
+            )
+            """
     _EXPECTED_COLUMNS = {
         "skills": {
             "skill_id": ("TEXT", True, 1),
@@ -467,21 +482,7 @@ class SQLiteSkillRepository:
                     REFERENCES skill_versions(skill_id, version) ON DELETE CASCADE
             )
             """,
-            """
-            CREATE TABLE IF NOT EXISTS skill_approvals (
-                approval_id INTEGER PRIMARY KEY,
-                skill_id TEXT NOT NULL,
-                version TEXT NOT NULL,
-                actor_user_id TEXT NOT NULL,
-                approved_at TEXT NOT NULL,
-                content_digest TEXT NOT NULL CHECK (length(content_digest) = 64),
-                package_digest TEXT NOT NULL CHECK (length(package_digest) = 64),
-                permissions_json TEXT NOT NULL,
-                UNIQUE (skill_id, version),
-                FOREIGN KEY (skill_id, version)
-                    REFERENCES skill_versions(skill_id, version) ON DELETE CASCADE
-            )
-            """,
+            cls._SKILL_APPROVALS_TABLE_DEFINITION,
             """
             CREATE TABLE IF NOT EXISTS skill_invocations (
                 invocation_id TEXT PRIMARY KEY NOT NULL,
@@ -615,6 +616,16 @@ class SQLiteSkillRepository:
             if cls._normalize_sql(sql_row["sql"]) != expected_sql:
                 raise SkillStateError(
                     "Skill table skill_versions has incompatible lifecycle constraints"
+                )
+        if table_name == "skill_approvals":
+            expected_sql = cls._normalize_sql(
+                cls._SKILL_APPROVALS_TABLE_DEFINITION.replace(
+                    "CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1
+                )
+            )
+            if cls._normalize_sql(sql_row["sql"]) != expected_sql:
+                raise SkillStateError(
+                    "Skill table skill_approvals has incompatible constraints"
                 )
 
     @classmethod
