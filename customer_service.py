@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import time
-import uuid
 from typing import Any, TypedDict
 
 import requests
 from langgraph.graph import END, StateGraph
 
+from conversation_repository import ConversationNotFoundError
 from knowledge.service import detect_brand, is_technical_support_query
 
 
@@ -20,6 +20,7 @@ OUT_OF_SCOPE_REPLY = (
 
 class CustomerState(TypedDict, total=False):
     session_id: str
+    owner_user_id: str
     customer_query: str
     query_type: str
     agent: str
@@ -131,7 +132,12 @@ class CustomerService:
 
     def _classify(self, state: CustomerState) -> CustomerState:
         query_type, agent = classify_query(state["customer_query"])
-        self.conversations.add_message(state["session_id"], "user", state["customer_query"])
+        self.conversations.add_message(
+            state["owner_user_id"],
+            state["session_id"],
+            "user",
+            state["customer_query"],
+        )
         return {"query_type": query_type, "agent": agent}
 
     def _retrieve(self, state: CustomerState) -> CustomerState:
@@ -163,13 +169,33 @@ class CustomerService:
         return {"response": OUT_OF_SCOPE_REPLY, "citations": [], "model_status": "not_used"}
 
     def _persist(self, state: CustomerState) -> CustomerState:
-        self.conversations.add_message(state["session_id"], "assistant", state["response"])
+        self.conversations.add_message(
+            state["owner_user_id"],
+            state["session_id"],
+            "assistant",
+            state["response"],
+        )
         return {}
 
-    def handle(self, message: str, session_id: str | None = None) -> dict[str, Any]:
-        value = session_id or str(uuid.uuid4())
-        self.conversations.create_session(value)
-        state = self.graph.invoke({"session_id": value, "customer_query": message})
+    def handle(
+        self,
+        message: str,
+        user_id: str,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        if session_id is None:
+            value = self.conversations.create_session(user_id)
+        else:
+            value = str(session_id)
+            if self.conversations.get_session(user_id, value) is None:
+                raise ConversationNotFoundError("session not found")
+        state = self.graph.invoke(
+            {
+                "session_id": value,
+                "owner_user_id": user_id,
+                "customer_query": message,
+            }
+        )
         return {
             "session_id": value,
             "response": state["response"],

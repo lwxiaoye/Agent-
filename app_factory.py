@@ -6,10 +6,14 @@ import logging
 import uuid
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, g, jsonify, render_template, request
 from werkzeug.exceptions import BadRequest, HTTPException, RequestEntityTooLarge, UnsupportedMediaType
 
-from conversation_repository import ConversationError, SQLiteConversationRepository
+from conversation_repository import (
+    ConversationError,
+    ConversationNotFoundError,
+    SQLiteConversationRepository,
+)
 from customer_service import CustomerService, DeepSeekClient
 from identity.http import register_identity_http, require_auth, require_csrf
 from identity.repository import SQLiteIdentityRepository
@@ -99,23 +103,29 @@ def create_app(
                 uuid.UUID(str(session_id))
             except ValueError:
                 return jsonify({"error": "session_id must be a UUID"}), 400
-        return jsonify(service.handle(message.strip(), session_id))
+        return jsonify(
+            service.handle(message.strip(), g.current_user.user_id, session_id)
+        )
 
     @app.post("/api/new_session")
     @require_auth
     @require_csrf
     def new_session():
-        return jsonify({"session_id": conversations.create_session()})
+        return jsonify(
+            {"session_id": conversations.create_session(g.current_user.user_id)}
+        )
 
     @app.get("/api/sessions")
     @require_auth
     def sessions_list():
-        return jsonify({"sessions": conversations.list_sessions()})
+        return jsonify(
+            {"sessions": conversations.list_sessions(g.current_user.user_id)}
+        )
 
     @app.get("/api/sessions/<uuid:session_id>")
     @require_auth
     def session_detail(session_id):
-        item = conversations.get_session(str(session_id))
+        item = conversations.get_session(g.current_user.user_id, str(session_id))
         if item is None:
             return jsonify({"error": "session not found"}), 404
         return jsonify({"session": item})
@@ -124,7 +134,7 @@ def create_app(
     @require_auth
     @require_csrf
     def session_delete(session_id):
-        if not conversations.delete_session(str(session_id)):
+        if not conversations.delete_session(g.current_user.user_id, str(session_id)):
             return jsonify({"error": "session not found"}), 404
         return jsonify({"message": "会话删除成功"})
 
@@ -150,6 +160,10 @@ def create_app(
     @app.errorhandler(BadRequest)
     def bad_request(error):
         return jsonify({"error": error.description}), 400
+
+    @app.errorhandler(ConversationNotFoundError)
+    def conversation_not_found(_error):
+        return jsonify({"error": "session not found"}), 404
 
     @app.errorhandler(ConversationError)
     def conversation_error(error):
@@ -210,7 +224,9 @@ def build_default_app(settings: Settings | None = None, *, rebuild_knowledge: bo
         web_search=web_search,
     )
     conversations = SQLiteConversationRepository(
-        settings.database_path, max_message_chars=settings.max_message_chars
+        settings.database_path,
+        max_message_chars=settings.max_message_chars,
+        allow_legacy_owner=settings.app_env != "production",
     )
     identity_repository = SQLiteIdentityRepository(settings.database_path)
     identity_service = IdentityService(

@@ -1,5 +1,6 @@
-from dataclasses import dataclass
+import pytest
 
+from conversation_repository import ConversationNotFoundError
 from customer_service import CustomerService
 from knowledge.models import KnowledgeChunk, RetrievalResult
 from knowledge.service import Citation, KnowledgeService, SearchOutcome
@@ -51,12 +52,22 @@ class FakeLlm:
 class FakeConversations:
     def __init__(self):
         self.messages = []
+        self.sessions = {}
 
-    def create_session(self, session_id=None):
-        return session_id or "00000000-0000-0000-0000-000000000001"
+    def create_session(self, owner_user_id, session_id=None):
+        value = session_id or "00000000-0000-0000-0000-000000000001"
+        self.sessions[value] = owner_user_id
+        return value
 
-    def add_message(self, session_id, role, content):
-        self.messages.append((session_id, role, content))
+    def get_session(self, owner_user_id, session_id):
+        if self.sessions.get(session_id) != owner_user_id:
+            return None
+        return {"session_id": session_id, "conversation_history": []}
+
+    def add_message(self, owner_user_id, session_id, role, content):
+        if self.sessions.get(session_id) != owner_user_id:
+            raise ConversationNotFoundError("session not found")
+        self.messages.append((owner_user_id, session_id, role, content))
 
 
 class EmptyRepository:
@@ -80,20 +91,20 @@ def test_iphone_question_is_grounded_and_persisted():
     conversations = FakeConversations()
     service = CustomerService(knowledge, conversations, llm)
 
-    result = service.handle("iPhone 为什么充不进去电", "00000000-0000-0000-0000-000000000001")
+    result = service.handle("iPhone 为什么充不进去电", "user-1")
 
     assert result["query_type"] == "technical_support"
     assert result["model_status"] == "ok"
     assert result["citations"][0]["url"].startswith("https://support.apple.com/")
     assert "只依据" in llm.calls[0][0]
-    assert conversations.messages[0][1] == "user"
-    assert conversations.messages[-1][1] == "assistant"
+    assert conversations.messages[0][2] == "user"
+    assert conversations.messages[-1][2] == "assistant"
 
 
 def test_legion_question_routes_to_technical_support():
     service = CustomerService(FakeKnowledge(_outcome("lenovo")), FakeConversations(), FakeLlm("检查官方驱动。[1]"))
 
-    result = service.handle("拯救者无线网卡驱动怎么更新")
+    result = service.handle("拯救者无线网卡驱动怎么更新", "user-1")
 
     assert result["query_type"] == "technical_support"
     assert result["agent"] == "技术支持专家"
@@ -107,7 +118,7 @@ def test_lenovo_webcam_question_reaches_retrieval():
         FakeLlm("检查 Lenovo 官方摄像头支持资料。[1]"),
     )
 
-    result = service.handle("Lenovo webcam not working")
+    result = service.handle("Lenovo webcam not working", "user-1")
 
     assert result["query_type"] == "technical_support"
     assert knowledge.queries == ["Lenovo webcam not working"]
@@ -127,7 +138,7 @@ def test_lenovo_fault_reaches_web_fallback_end_to_end():
         FakeLlm("请按官方步骤检查电源。[1]"),
     )
 
-    result = service.handle("Lenovo won't turn on")
+    result = service.handle("Lenovo won't turn on", "user-1")
 
     assert result["query_type"] == "technical_support"
     assert web.calls == [("Lenovo won't turn on", "lenovo")]
@@ -149,7 +160,7 @@ def test_chinese_branded_fault_reaches_web_fallback_end_to_end():
             FakeLlm("请按官方步骤排查。[1]"),
         )
 
-        result = service.handle(query)
+        result = service.handle(query, "user-1")
 
         assert result["query_type"] == "technical_support"
         assert web.calls == [(query, brand)]
@@ -161,7 +172,7 @@ def test_model_error_uses_grounded_fallback():
         FakeKnowledge(_outcome("apple")), FakeConversations(), FakeLlm(error=TimeoutError("timeout"))
     )
 
-    result = service.handle("iPhone 电池问题")
+    result = service.handle("iPhone 电池问题", "user-1")
 
     assert result["model_status"] == "fallback"
     assert "Demo 降级模式" in result["response"]
@@ -173,7 +184,7 @@ def test_out_of_scope_skips_retrieval_and_model():
     llm = FakeLlm("不应调用")
     service = CustomerService(knowledge, FakeConversations(), llm)
 
-    result = service.handle("帮我写一首关于月亮的诗")
+    result = service.handle("帮我写一首关于月亮的诗", "user-1")
 
     assert result["query_type"] == "out_of_scope"
     assert knowledge.queries == []
@@ -191,8 +202,32 @@ def test_apple_fruit_fault_words_stay_out_of_scope():
         llm = FakeLlm("不应调用")
         service = CustomerService(knowledge, FakeConversations(), llm)
 
-        result = service.handle(query)
+        result = service.handle(query, "user-1")
 
         assert result["query_type"] == "out_of_scope"
         assert knowledge.queries == []
         assert llm.calls == []
+
+
+def test_handle_rejects_a_session_owned_by_another_user_before_persisting():
+    conversations = FakeConversations()
+    session_id = conversations.create_session("alice")
+    service = CustomerService(
+        FakeKnowledge(_outcome("apple")), conversations, FakeLlm("answer [1]")
+    )
+
+    with pytest.raises(ConversationNotFoundError, match="session not found"):
+        service.handle("iPhone cannot charge", "bob", session_id)
+
+    assert conversations.messages == []
+
+
+def test_handle_creates_new_session_for_authenticated_owner():
+    conversations = FakeConversations()
+    service = CustomerService(
+        FakeKnowledge(_outcome("apple")), conversations, FakeLlm("answer [1]")
+    )
+
+    result = service.handle("iPhone cannot charge", "alice")
+
+    assert conversations.sessions[result["session_id"]] == "alice"

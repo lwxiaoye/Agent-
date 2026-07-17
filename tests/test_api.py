@@ -5,13 +5,14 @@ import pytest
 from werkzeug.security import generate_password_hash
 
 from app_factory import build_default_app, create_app
+from conversation_repository import ConversationNotFoundError, SQLiteConversationRepository
 from identity.repository import SQLiteIdentityRepository
 from identity.service import IdentityService
 from settings import Settings
 
 
 class FakeService:
-    def handle(self, message, session_id=None):
+    def handle(self, message, user_id, session_id=None):
         return {
             "session_id": session_id or "00000000-0000-0000-0000-000000000001",
             "response": "请检查电源。[1]",
@@ -23,16 +24,16 @@ class FakeService:
 
 
 class FakeConversations:
-    def create_session(self, session_id=None):
+    def create_session(self, owner_user_id, session_id=None):
         return session_id or "00000000-0000-0000-0000-000000000002"
 
-    def list_sessions(self):
+    def list_sessions(self, owner_user_id):
         return [{"session_id": "00000000-0000-0000-0000-000000000001", "message_count": 1}]
 
-    def get_session(self, session_id):
+    def get_session(self, owner_user_id, session_id):
         return {"session_id": session_id, "conversation_history": []}
 
-    def delete_session(self, session_id):
+    def delete_session(self, owner_user_id, session_id):
         return True
 
     def health(self):
@@ -163,6 +164,85 @@ def test_new_session_id_is_accepted_by_chat(tmp_path):
     assert response.get_json()["session_id"] == session_id
 
 
+class OwnershipAwareFakeService:
+    def __init__(self, conversations):
+        self.conversations = conversations
+
+    def handle(self, message, user_id, session_id=None):
+        if session_id is None:
+            session_id = self.conversations.create_session(user_id)
+        elif self.conversations.get_session(user_id, session_id) is None:
+            raise ConversationNotFoundError("session not found")
+        return {
+            "session_id": session_id,
+            "response": "owner-scoped response",
+            "query_type": "technical_support",
+            "agent": "technical support",
+            "citations": [],
+            "model_status": "ok",
+        }
+
+
+def _two_user_clients(tmp_path):
+    settings = _settings(tmp_path)
+    identity_repository = SQLiteIdentityRepository(settings.database_path)
+    identity_repository.create_user(
+        "alice@example.com", generate_password_hash("alice-password"), {"user"}
+    )
+    identity_repository.create_user(
+        "bob@example.com", generate_password_hash("bob-password"), {"user"}
+    )
+    conversations = SQLiteConversationRepository(settings.database_path)
+    identity = IdentityService(
+        identity_repository, session_hours=settings.auth_session_hours
+    )
+    app = create_app(
+        settings,
+        OwnershipAwareFakeService(conversations),
+        conversations,
+        FakeKnowledgeRepository(),
+        identity,
+    )
+    app.config["TESTING"] = True
+
+    clients = []
+    for email, password in (
+        ("alice@example.com", "alice-password"),
+        ("bob@example.com", "bob-password"),
+    ):
+        client = app.test_client()
+        login_response = client.post(
+            "/api/auth/login", json={"email": email, "password": password}
+        )
+        client.csrf_headers = {
+            "X-CSRF-Token": login_response.get_json()["csrf_token"]
+        }
+        clients.append(client)
+    return clients
+
+
+def test_users_cannot_read_delete_or_message_each_others_sessions(tmp_path):
+    alice, bob = _two_user_clients(tmp_path)
+    session_id = alice.post(
+        "/api/new_session", headers=alice.csrf_headers
+    ).get_json()["session_id"]
+
+    assert alice.get(f"/api/sessions/{session_id}").status_code == 200
+    assert bob.get(f"/api/sessions/{session_id}").status_code == 404
+    assert (
+        bob.delete(f"/api/sessions/{session_id}", headers=bob.csrf_headers).status_code
+        == 404
+    )
+    message = bob.post(
+        "/api/chat",
+        json={"message": "read Alice's conversation", "session_id": session_id},
+        headers=bob.csrf_headers,
+    )
+    assert message.status_code == 404
+    assert message.get_json() == {"error": "session not found"}
+    assert alice.get(f"/api/sessions/{session_id}").status_code == 200
+
+
 def test_missing_route_remains_not_found(tmp_path, caplog):
     with caplog.at_level("ERROR", logger="app_factory"):
         response = _client(tmp_path).get("/favicon.ico")
@@ -257,3 +337,27 @@ def test_build_default_app_wires_enabled_tavily_search(monkeypatch, tmp_path):
         "max_results": 2,
     }
     assert captured["service"]["web_search"] is web_search
+
+
+def test_build_default_app_disallows_legacy_conversation_owner_in_production(
+    monkeypatch, tmp_path
+):
+    captured = {}
+    _stub_default_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        "app_factory.SQLiteConversationRepository",
+        lambda *_args, **kwargs: captured.update(kwargs) or object(),
+    )
+    monkeypatch.setattr(
+        "app_factory.ChromaKnowledgeRepository.from_persistent",
+        lambda **_kwargs: FakeKnowledgeRepository(),
+    )
+    settings = replace(
+        _settings(tmp_path),
+        app_env="production",
+        flask_secret_key="production-signing-secret",
+    )
+
+    build_default_app(settings)
+
+    assert captured["allow_legacy_owner"] is False

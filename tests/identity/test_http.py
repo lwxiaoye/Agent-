@@ -22,16 +22,16 @@ class FakeService:
 
 
 class FakeConversations:
-    def create_session(self):
+    def create_session(self, owner_user_id):
         return "00000000-0000-0000-0000-000000000001"
 
-    def list_sessions(self):
+    def list_sessions(self, owner_user_id):
         return []
 
-    def get_session(self, session_id):
+    def get_session(self, owner_user_id, session_id):
         return {"session_id": session_id}
 
-    def delete_session(self, session_id):
+    def delete_session(self, owner_user_id, session_id):
         return True
 
     def health(self):
