@@ -415,15 +415,15 @@ Approved visual direction:
 - Context quota ring and profile/memory button visible without overwhelming the chat.
 - Admin functions clearly separated by role while sharing the same visual system.
 
-Original reference images were local temporary files and will be lost after reinstall unless separately backed up. Their previous paths were:
+The five original reference images are preserved in the branch so they do not depend on the previous machine's clipboard temp directory:
 
-- `C:/Users/31898/AppData/Local/Temp/codex-clipboard-aa73f26c-7196-45fb-929c-7ebf63b053c8.png` — atomic black/red logo on warm-white background
-- `C:/Users/31898/AppData/Local/Temp/codex-clipboard-0eff6b14-3fad-4994-88b5-01831e6771dc.png` — current/old customer-service layout reference
-- `C:/Users/31898/AppData/Local/Temp/codex-clipboard-0538a02a-48c9-4786-a4d8-eacafb91a0b9.png` — MiMo warm-white visual reference
-- `C:/Users/31898/AppData/Local/Temp/codex-clipboard-58c4b3f9-c873-464b-8a97-4377cd9b0e07.png` — minimalist Agent cover reference
-- `C:/Users/31898/AppData/Local/Temp/codex-clipboard-2793018a-63a3-4b4d-b2e3-4ea8281bec8f.png` — marketplace Skill-card reference
+- `assets/references/atomic-logo-source.png` — atomic black/red logo on warm-white background
+- `assets/references/legacy-chat-layout.png` — current/old customer-service layout reference
+- `assets/references/mimo-warm-white-reference.png` — MiMo warm-white visual reference
+- `assets/references/minimal-agent-cover.png` — minimalist Agent cover reference
+- `assets/references/skill-marketplace-cards.png` — marketplace Skill-card reference
 
-Action before reinstall if possible: copy these five images into a safe external location. They are not currently committed because they came from a temp clipboard directory and the logo requires a deliberate transparent-background derivative, not an accidental screenshot commit.
+The logo file is the untouched source reference. The requested transparent-background black/red derivative is still pending and must be created deliberately during UI implementation; do not destructively overwrite the source.
 
 When resuming UI work:
 
