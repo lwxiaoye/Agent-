@@ -1,20 +1,24 @@
-"""Safe, deterministic import of immutable Skill ZIP packages."""
+"""Safe, deterministic import of immutable Skill ZIP and pinned Git packages."""
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
+import threading
 import unicodedata
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 import yaml
@@ -74,14 +78,36 @@ class _Member:
     is_dir: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _GitCommandResult:
+    stdout: bytes
+    stderr: bytes
+    stdout_truncated: bool
+    stderr_truncated: bool
+
+
 class SkillPackageImporter:
-    """Validate and atomically store untrusted Skill ZIP archives."""
+    """Validate and atomically store untrusted Skill package sources."""
 
     MAX_FILES = 1_000
     MAX_ARCHIVE_ENTRIES = 2_000
     MAX_FILE_BYTES = 10 * 1024 * 1024
     MAX_TOTAL_BYTES = 50 * 1024 * 1024
     MAX_COMPRESSION_RATIO = 200
+    GIT_TIMEOUT_SECONDS = 60
+    MAX_GIT_OUTPUT_BYTES = 1024 * 1024
+    _FULL_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+    _VCS_DIRECTORIES = {".git", ".hg", ".svn", ".bzr", "cvs"}
+    _VCS_FILES = {
+        ".git",
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
+        ".lfsconfig",
+        ".hgignore",
+        ".hgtags",
+        ".bzrignore",
+    }
     _UNSAFE_WINDOWS_ATTRIBUTES = (
         0x0004  # FILE_ATTRIBUTE_SYSTEM
         | 0x0040  # FILE_ATTRIBUTE_DEVICE
@@ -121,27 +147,9 @@ class SkillPackageImporter:
                     tempfile.mkdtemp(prefix=".import-", dir=self.package_root)
                 )
                 self._extract(source, members, staging)
-            manifest, canonical_manifest = self._load_manifest(staging)
-            manifest_path = staging / "manifest.json"
-            manifest_path.write_bytes(canonical_manifest)
-            self._validate_staged_size(staging)
-            content_digest = hashlib.sha256(canonical_manifest).hexdigest()
-            package_digest = self._tree_digest(staging)
-            destination = self.package_root / package_digest
-            try:
-                staging.rename(destination)
-                staging = None
-            except FileExistsError:
-                if self._tree_digest(destination) != package_digest:
-                    raise PackageImportError(
-                        "content-addressed package storage is inconsistent"
-                    )
-            return ImportedSkillPackage(
-                manifest=manifest,
-                package_dir=destination,
-                package_digest=package_digest,
-                content_digest=content_digest,
-            )
+            result = self._publish_staging(staging)
+            staging = None
+            return result
         except PackageImportError:
             raise
         except (
@@ -163,6 +171,349 @@ class SkillPackageImporter:
                     raise PackageImportError(
                         "could not clean partial Skill package"
                     ) from error
+
+    def import_git(self, source_url: str, commit: str) -> ImportedSkillPackage:
+        """Import exactly one commit from a non-interactive HTTPS Git source."""
+        self._validate_git_source(source_url, commit)
+        self.package_root.mkdir(parents=True, exist_ok=True)
+        operation: Path | None = None
+        try:
+            operation = Path(
+                tempfile.mkdtemp(prefix=".git-import-", dir=self.package_root)
+            )
+            repository = operation / "checkout"
+            home = operation / "home"
+            hooks = operation / "hooks"
+            template = operation / "template"
+            temporary = operation / "tmp"
+            for directory in (home, hooks, template, temporary):
+                directory.mkdir()
+
+            environment = self._git_environment(home, temporary)
+            prefix = self._git_prefix(hooks)
+            self._run_git(
+                [*prefix, "init", "--quiet", f"--template={template}", str(repository)],
+                cwd=operation,
+                environment=environment,
+            )
+            self._run_git(
+                [*prefix, "-C", str(repository), "remote", "add", "origin", source_url],
+                cwd=operation,
+                environment=environment,
+            )
+            self._run_git(
+                [
+                    *prefix,
+                    "-C",
+                    str(repository),
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    "origin",
+                    commit,
+                ],
+                cwd=operation,
+                environment=environment,
+            )
+            self._run_git(
+                [
+                    *prefix,
+                    "-C",
+                    str(repository),
+                    "checkout",
+                    "--quiet",
+                    "--detach",
+                    "--no-recurse-submodules",
+                    "FETCH_HEAD",
+                ],
+                cwd=operation,
+                environment=environment,
+            )
+            head = self._run_git(
+                [*prefix, "-C", str(repository), "rev-parse", "--verify", "HEAD"],
+                cwd=operation,
+                environment=environment,
+            )
+            try:
+                resolved_head = head.stdout.decode("ascii").strip()
+            except UnicodeError as error:
+                raise PackageImportError(
+                    "Git checkout did not resolve to the pinned commit"
+                ) from error
+            if head.stdout_truncated or resolved_head != commit:
+                raise PackageImportError(
+                    "Git checkout did not resolve to the pinned commit"
+                )
+
+            index = self._run_git(
+                [
+                    *prefix,
+                    "-C",
+                    str(repository),
+                    "ls-files",
+                    "--stage",
+                    "-z",
+                ],
+                cwd=operation,
+                environment=environment,
+            )
+            if index.stdout_truncated:
+                raise PackageImportError("Git package index exceeds the size limit")
+            if any(
+                entry.startswith(b"160000 ")
+                for entry in index.stdout.split(b"\0")
+                if entry
+            ):
+                raise PackageImportError("Git Skill packages must not use submodules")
+
+            # Validate types before deleting metadata so a hostile checkout cannot
+            # hide a link behind a directory name that we intend to remove.
+            self._regular_files(repository)
+            self._remove_vcs_metadata(repository)
+            self._validate_filesystem_paths(repository)
+            result = self._publish_staging(repository)
+            operation_repository = operation / "checkout"
+            if operation_repository.exists():
+                raise PackageImportError("Git package publication was not atomic")
+            return result
+        except PackageImportError:
+            raise
+        except (OSError, RuntimeError, UnicodeError, ValueError) as error:
+            raise PackageImportError("Git Skill package import failed") from error
+        finally:
+            if operation is not None:
+                try:
+                    shutil.rmtree(operation)
+                except OSError as error:
+                    raise PackageImportError(
+                        "could not clean partial Git Skill package"
+                    ) from error
+
+    @classmethod
+    def _validate_git_source(cls, source_url: str, commit: str) -> None:
+        if not isinstance(commit, str) or cls._FULL_COMMIT.fullmatch(commit) is None:
+            raise PackageImportError(
+                "Git imports require an exact lowercase commit identifier"
+            )
+        if (
+            not isinstance(source_url, str)
+            or len(source_url) > 2_048
+            or not source_url.startswith("https://")
+            or source_url != source_url.strip()
+            or any(ord(character) < 0x20 for character in source_url)
+            or "\\" in source_url
+        ):
+            raise PackageImportError("Git imports require a safe HTTPS source")
+        try:
+            parsed = urlsplit(source_url)
+            port = parsed.port
+        except ValueError as error:
+            raise PackageImportError(
+                "Git imports require a safe HTTPS source"
+            ) from error
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or "%" in parsed.netloc
+            or parsed.query
+            or parsed.fragment
+            or port == 0
+        ):
+            raise PackageImportError("Git imports require a safe HTTPS source")
+        hostname = parsed.hostname.rstrip(".").casefold()
+        if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+            raise PackageImportError("Git imports require a public HTTPS source")
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            try:
+                hostname.encode("idna").decode("ascii")
+            except UnicodeError as error:
+                raise PackageImportError(
+                    "Git imports require a public HTTPS source"
+                ) from error
+        else:
+            if not address.is_global:
+                raise PackageImportError("Git imports require a public HTTPS source")
+
+    @staticmethod
+    def _git_environment(home: Path, temporary: Path) -> dict[str, str]:
+        environment = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home),
+            "TMP": str(temporary),
+            "TEMP": str(temporary),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GCM_INTERACTIVE": "Never",
+            "GIT_ASKPASS": "",
+            "SSH_ASKPASS": "",
+            "LANG": "C",
+            "LC_ALL": "C",
+        }
+        for name in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            value = os.environ.get(name)
+            if value:
+                environment[name] = value
+        return environment
+
+    @staticmethod
+    def _git_prefix(hooks: Path) -> list[str]:
+        return [
+            "git",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.interactive=never",
+            "-c",
+            "core.askPass=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            f"core.hooksPath={hooks}",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "filter.lfs.required=false",
+            "-c",
+            "filter.lfs.smudge=cat",
+            "-c",
+            "filter.lfs.process=",
+        ]
+
+    def _run_git(
+        self, args: list[str], *, cwd: Path, environment: dict[str, str]
+    ) -> _GitCommandResult:
+        try:
+            process = subprocess.Popen(
+                args,
+                cwd=str(cwd),
+                env=environment,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise PackageImportError("Git command could not be started") from error
+
+        buffers = [bytearray(), bytearray()]
+        truncated = [False, False]
+
+        def drain(stream: BinaryIO, index: int) -> None:
+            try:
+                while chunk := stream.read(64 * 1024):
+                    remaining = self.MAX_GIT_OUTPUT_BYTES - len(buffers[index])
+                    if remaining > 0:
+                        buffers[index].extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        truncated[index] = True
+            except (OSError, ValueError):
+                truncated[index] = True
+
+        assert process.stdout is not None and process.stderr is not None
+        readers = [
+            threading.Thread(target=drain, args=(process.stdout, 0), daemon=True),
+            threading.Thread(target=drain, args=(process.stderr, 1), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            return_code = process.wait(timeout=self.GIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            return_code = -1
+        for reader in readers:
+            reader.join(timeout=5)
+        if any(reader.is_alive() for reader in readers):
+            raise PackageImportError("Git command output could not be bounded")
+        if timed_out:
+            raise PackageImportError("Git command timed out")
+        if return_code != 0:
+            raise PackageImportError("Git command failed")
+        return _GitCommandResult(
+            stdout=bytes(buffers[0]),
+            stderr=bytes(buffers[1]),
+            stdout_truncated=truncated[0],
+            stderr_truncated=truncated[1],
+        )
+
+    @classmethod
+    def _remove_vcs_metadata(cls, root: Path) -> None:
+        for directory, directory_names, file_names in os.walk(
+            root, topdown=False, followlinks=False
+        ):
+            parent = Path(directory)
+            for file_name in file_names:
+                if file_name.casefold() in cls._VCS_FILES:
+                    (parent / file_name).unlink()
+            for directory_name in directory_names:
+                if directory_name.casefold() in cls._VCS_DIRECTORIES:
+                    shutil.rmtree(parent / directory_name)
+
+    def _validate_filesystem_paths(self, root: Path) -> None:
+        canonical_spellings: dict[str, str] = {}
+        for path in self._regular_files(root):
+            relative = path.relative_to(root).as_posix()
+            safe = self._safe_path(relative)
+            if safe.as_posix() != relative:
+                raise PackageImportError("unsafe path in Skill package")
+            for component_count in range(1, len(safe.parts) + 1):
+                prefix = PurePosixPath(*safe.parts[:component_count])
+                key = self._collision_key(prefix)
+                spelling = prefix.as_posix()
+                existing = canonical_spellings.get(key)
+                if existing is not None and existing != spelling:
+                    raise PackageImportError("duplicate normalized package path")
+                canonical_spellings.setdefault(key, spelling)
+
+    def _publish_staging(self, staging: Path) -> ImportedSkillPackage:
+        manifest, canonical_manifest = self._load_manifest(staging)
+        manifest_path = staging / "manifest.json"
+        manifest_path.write_bytes(canonical_manifest)
+        self._validate_staged_size(staging)
+        content_digest = hashlib.sha256(canonical_manifest).hexdigest()
+        package_digest = self._tree_digest(staging)
+        destination = self.package_root / package_digest
+        try:
+            staging.rename(destination)
+        except FileExistsError:
+            if self._tree_digest(destination) != package_digest:
+                raise PackageImportError(
+                    "content-addressed package storage is inconsistent"
+                )
+            try:
+                shutil.rmtree(staging)
+            except OSError as error:
+                raise PackageImportError(
+                    "could not clean duplicate Skill package"
+                ) from error
+        return ImportedSkillPackage(
+            manifest=manifest,
+            package_dir=destination,
+            package_digest=package_digest,
+            content_digest=content_digest,
+        )
 
     def _validate_members(self, source: zipfile.ZipFile) -> list[_Member]:
         members: list[_Member] = []
@@ -388,9 +739,7 @@ class SkillPackageImporter:
         try:
             candidate = SkillManifest.model_validate(candidate_payload)
         except ValidationError as error:
-            raise PackageImportError(
-                "conflicting Skill routing metadata"
-            ) from error
+            raise PackageImportError("conflicting Skill routing metadata") from error
         if candidate != manifest:
             raise PackageImportError("conflicting Skill routing metadata")
 
@@ -450,8 +799,7 @@ class SkillPackageImporter:
             raise PackageImportError("SKILL.md frontmatter must be an object")
 
         manifest_keys = {
-            field.alias or name
-            for name, field in SkillManifest.model_fields.items()
+            field.alias or name for name, field in SkillManifest.model_fields.items()
         }
         manifest_keys.add("description")
         nested = raw.get("manifest")
